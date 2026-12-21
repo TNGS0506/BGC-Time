@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar as CalendarIcon,
   CheckCircle2,
@@ -80,18 +80,25 @@ export function ClockView({
     return () => window.clearInterval(id);
   }, []);
 
+  const effectiveLocations = useMemo(() => {
+    const ids = employee.workLocationIds;
+    if (!ids || ids.length === 0) return locations;
+    const assigned = locations.filter((l) => ids.includes(l.id));
+    return assigned.length > 0 ? assigned : locations;
+  }, [employee.workLocationIds, locations]);
+
   // Keep pin synced when first location loads from Firestore
   useEffect(() => {
-    if (scenario === 'office' && locations[0]) {
-      setPin({ lat: locations[0].lat, lng: locations[0].lng });
+    if (scenario === 'office' && effectiveLocations[0]) {
+      setPin({ lat: effectiveLocations[0].lat, lng: effectiveLocations[0].lng });
     }
-  }, [locations, scenario]);
+  }, [effectiveLocations, scenario]);
 
   const myRecords = records.filter((r) => r.userId === employee.id);
   const openRecord = myRecords.find((r) => r.clockOutUtc === null) ?? null;
   const pendingCount = records.filter((r) => r.pendingSync).length;
 
-  const geo = evaluateGeofence(pin.lat, pin.lng, locations);
+  const geo = evaluateGeofence(pin.lat, pin.lng, effectiveLocations);
   const activeRadius = geo.location?.radiusMeters ?? 100;
 
   const handleUseRealGps = () => {
@@ -308,10 +315,10 @@ export function ClockView({
           </div>
 
           <GeofenceMap
-            locations={locations}
+            locations={effectiveLocations}
             userPosition={pin}
             userInside={geo.inside}
-            center={[locations[0]?.lat ?? 47.9185, locations[0]?.lng ?? 106.9176]}
+            center={[effectiveLocations[0]?.lat ?? 47.9185, effectiveLocations[0]?.lng ?? 106.9176]}
             zoom={16}
             heightClass="h-72"
             onMapClick={(lat, lng) => {
@@ -339,7 +346,9 @@ export function ClockView({
                 label: locale === 'mn' ? 'Ажлын бүсэд' : 'Inside site',
                 onClick: () => {
                   setScenario('office');
-                  if (locations[0]) setPin({ lat: locations[0].lat, lng: locations[0].lng });
+                  if (effectiveLocations[0]) {
+                    setPin({ lat: effectiveLocations[0].lat, lng: effectiveLocations[0].lng });
+                  }
                 },
               },
               {
@@ -347,7 +356,7 @@ export function ClockView({
                 label: locale === 'mn' ? 'Гадуур (250м)' : 'Outside (250m)',
                 onClick: () => {
                   setScenario('outside');
-                  const base = locations[0] ?? { lat: 47.9185, lng: 106.9176 };
+                  const base = effectiveLocations[0] ?? { lat: 47.9185, lng: 106.9176 };
                   setPin({
                     lat: Number((base.lat + 0.0022).toFixed(6)),
                     lng: Number((base.lng + 0.0012).toFixed(6)),
@@ -359,7 +368,9 @@ export function ClockView({
                 label: t.gpsMock,
                 onClick: () => {
                   setScenario('mock');
-                  if (locations[0]) setPin({ lat: locations[0].lat, lng: locations[0].lng });
+                  if (effectiveLocations[0]) {
+                    setPin({ lat: effectiveLocations[0].lat, lng: effectiveLocations[0].lng });
+                  }
                 },
               },
             ].map((opt) => (

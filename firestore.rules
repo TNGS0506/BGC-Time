@@ -42,11 +42,40 @@ service cloud.firestore {
       );
     }
 
+    function isManager() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'manager' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
+    }
+
+    function isStaff() {
+      return isAdmin() || isManager();
+    }
+
+    function isFinance() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'finance' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
+    }
+
+    function canViewDirectory() {
+      return isAdmin() || isManager() || isFinance();
+    }
+
     function isCompanyMember() {
       return isAdmin() || (
         isSignedIn() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid))
       );
+    }
+
+    function hasActiveSession() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/sessions/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/sessions/$(request.auth.uid)).data.lastActiveAt is timestamp &&
+        request.time <= get(/databases/$(database)/documents/sessions/$(request.auth.uid)).data.lastActiveAt + duration.value(210, 's');
     }
 
     function isBootstrapUnclaimed() {
@@ -88,13 +117,13 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'displayName', 'code', 'role', 'department',
           'position', 'baseSalary', 'allowances', 'remoteAllowed',
-          'leaveBalance', 'active', 'createdAt', 'updatedAt'
+          'leaveBalance', 'active', 'workLocationIds', 'createdAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
         isValidId(data.uid) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
         data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
-        data.role in ['employee', 'admin'] &&
+        data.role in ['employee', 'manager', 'finance', 'admin'] &&
         data.department is string && data.department.size() <= 80 &&
         data.position is string && data.position.size() <= 80 &&
         data.baseSalary is number && data.baseSalary >= 0 && data.baseSalary <= 100000000 &&
@@ -102,6 +131,7 @@ service cloud.firestore {
         data.remoteAllowed is bool &&
         data.leaveBalance is number && data.leaveBalance >= 0 && data.leaveBalance <= 120 &&
         data.active is bool &&
+        (!('workLocationIds' in data) || (data.workLocationIds is list && data.workLocationIds.size() <= 30)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -245,6 +275,15 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidSession(data, userId) {
+      return data.keys().hasAll(['userId', 'createdAt', 'lastActiveAt']) &&
+        data.keys().hasOnly(['userId', 'createdAt', 'lastActiveAt']) &&
+        data.userId == userId &&
+        isValidId(data.userId) &&
+        data.createdAt is timestamp &&
+        data.lastActiveAt is timestamp;
+    }
+
     // ------------------------------------------------------------------------
     // Collection Rules
     // ------------------------------------------------------------------------
@@ -268,109 +307,146 @@ service cloud.firestore {
       allow update, delete: if isValidId(userId) && isAdmin();
     }
 
+    match /sessions/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId) &&
+        isValidSession(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().lastActiveAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId) &&
+        isValidSession(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().lastActiveAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastActiveAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(userId) && isAdmin() &&
+      allow get: if isValidId(userId) && (isOwner(userId) || (canViewDirectory() && hasActiveSession()));
+      allow list: if canViewDirectory() && hasActiveSession();
+      allow create: if isValidId(userId) &&
+        hasActiveSession() &&
         isValidUserProfile(incoming(), userId) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isManager() && incoming().role == 'employee')
+        );
       allow update: if isValidId(userId) && isSignedIn() &&
+        hasActiveSession() &&
         isValidUserProfile(incoming(), userId) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          (
+            isAdmin() &&
+            !incoming().diff(existing()).affectedKeys().hasAny(['baseSalary', 'allowances'])
+          ) ||
+          (
+            isFinance() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['baseSalary', 'allowances', 'updatedAt'])
+          ) ||
           (
             isOwner(userId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId) && isAdmin() && hasActiveSession();
 
       // Strictly isolated PII subcollection
       match /private/{docId} {
-        allow get: if isValidId(userId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow get: if isValidId(userId) && docId == 'info' && (isOwner(userId) || (canViewDirectory() && hasActiveSession()));
         allow list: if false;
         allow create: if isValidId(userId) && docId == 'info' &&
-          isAdmin() &&
+          hasActiveSession() &&
           isValidPrivateInfo(incoming(), userId) &&
           incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time;
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              isManager() &&
+              existsAfter(/databases/$(database)/documents/users/$(userId)) &&
+              getAfter(/databases/$(database)/documents/users/$(userId)).data.role == 'employee'
+            )
+          );
         allow update: if isValidId(userId) && docId == 'info' &&
-          isAdmin() &&
+          isAdmin() && hasActiveSession() &&
           isValidPrivateInfo(incoming(), userId) &&
           incoming().ownerId == existing().ownerId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'updatedAt']);
-        allow delete: if isValidId(userId) && docId == 'info' && isAdmin();
+        allow delete: if isValidId(userId) && docId == 'info' && isAdmin() && hasActiveSession();
       }
     }
 
     match /locations/{locationId} {
-      allow get: if isValidId(locationId) && isCompanyMember();
-      allow list: if isCompanyMember() && (resource.data.active == true || isAdmin());
-      allow create: if isValidId(locationId) && isAdmin() &&
+      allow get: if isValidId(locationId) && isCompanyMember() && hasActiveSession();
+      allow list: if isCompanyMember() && hasActiveSession();
+      allow create: if isValidId(locationId) && isStaff() && hasActiveSession() &&
         isValidJobLocation(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(locationId) && isAdmin() &&
+      allow update: if isValidId(locationId) && isStaff() && hasActiveSession() &&
         isValidJobLocation(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'lat', 'lng', 'radiusMeters', 'active', 'updatedAt']);
-      allow delete: if isValidId(locationId) && isAdmin();
+      allow delete: if isValidId(locationId) && isStaff() && hasActiveSession();
     }
 
     match /attendance/{recordId} {
-      allow get: if isValidId(recordId) && isCompanyMember() && (existing().userId == request.auth.uid || isAdmin());
-      allow list: if isCompanyMember() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isValidId(recordId) && isCompanyMember() &&
+      allow get: if isValidId(recordId) && isCompanyMember() && hasActiveSession() && (existing().userId == request.auth.uid || canViewDirectory());
+      allow list: if isCompanyMember() && hasActiveSession() && (resource.data.userId == request.auth.uid || canViewDirectory());
+      allow create: if isValidId(recordId) && isCompanyMember() && hasActiveSession() &&
         isValidAttendance(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isStaff() ||
           (incoming().userId == request.auth.uid && incoming().source in ['web', 'offline_sync'])
         );
-      allow update: if isValidId(recordId) && isCompanyMember() &&
+      allow update: if isValidId(recordId) && isCompanyMember() && hasActiveSession() &&
         isValidAttendance(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isStaff() ||
           (
             existing().userId == request.auth.uid &&
             !('clockOutIso' in existing()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['clockOutIso', 'workedMinutes', 'earlyLeaveMinutes', 'overtimeMinutes', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(recordId) && isAdmin();
+      allow delete: if isValidId(recordId) && isAdmin() && hasActiveSession();
     }
 
     match /requests/{requestId} {
-      allow get: if isValidId(requestId) && isCompanyMember() && (existing().userId == request.auth.uid || isAdmin());
-      allow list: if isCompanyMember() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isValidId(requestId) && isCompanyMember() &&
+      allow get: if isValidId(requestId) && isCompanyMember() && hasActiveSession() && (existing().userId == request.auth.uid || canViewDirectory());
+      allow list: if isCompanyMember() && hasActiveSession() && (resource.data.userId == request.auth.uid || canViewDirectory());
+      allow create: if isValidId(requestId) && isCompanyMember() && hasActiveSession() &&
         isValidWorkRequest(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isStaff() ||
           (incoming().userId == request.auth.uid && incoming().status == 'pending')
         );
-      allow update: if isValidId(requestId) && isCompanyMember() &&
+      allow update: if isValidId(requestId) && isCompanyMember() && hasActiveSession() &&
         isValidWorkRequest(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isStaff() ||
           (
             existing().userId == request.auth.uid &&
             existing().status == 'pending' &&
@@ -378,24 +454,24 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(requestId) && isAdmin();
+      allow delete: if isValidId(requestId) && isAdmin() && hasActiveSession();
     }
 
     match /announcements/{announcementId} {
-      allow get: if isValidId(announcementId) && isCompanyMember();
-      allow list: if isCompanyMember();
-      allow create: if isValidId(announcementId) && isAdmin() &&
+      allow get: if isValidId(announcementId) && isCompanyMember() && hasActiveSession();
+      allow list: if isCompanyMember() && hasActiveSession();
+      allow create: if isValidId(announcementId) && isStaff() && hasActiveSession() &&
         isValidAnnouncement(incoming()) &&
         incoming().authorId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(announcementId) && isAdmin() &&
+      allow update: if isValidId(announcementId) && isStaff() && hasActiveSession() &&
         isValidAnnouncement(incoming()) &&
         incoming().authorId == existing().authorId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'department', 'updatedAt']);
-      allow delete: if isValidId(announcementId) && isAdmin();
+      allow delete: if isValidId(announcementId) && isStaff() && hasActiveSession();
     }
 
     match /settings/bootstrap {
@@ -410,21 +486,21 @@ service cloud.firestore {
     }
 
     match /settings/{settingId} {
-      allow get: if settingId == 'org' && isCompanyMember();
+      allow get: if settingId == 'org' && isCompanyMember() && hasActiveSession();
       allow list: if false;
-      allow create: if settingId == 'org' && isAdmin() &&
+      allow create: if settingId == 'org' && isAdmin() && hasActiveSession() &&
         isValidOrgSettings(incoming()) &&
         incoming().updatedAt == request.time;
-      allow update: if settingId == 'org' && isAdmin() &&
+      allow update: if settingId == 'org' && isAdmin() && hasActiveSession() &&
         isValidOrgSettings(incoming()) &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
     match /auditLogs/{logId} {
-      allow get: if isValidId(logId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(logId) && isAdmin() &&
+      allow get: if isValidId(logId) && canViewDirectory() && hasActiveSession();
+      allow list: if canViewDirectory() && hasActiveSession();
+      allow create: if isValidId(logId) && canViewDirectory() && hasActiveSession() &&
         isValidAuditLog(incoming()) &&
         incoming().actorId == request.auth.uid &&
         incoming().createdAt == request.time;

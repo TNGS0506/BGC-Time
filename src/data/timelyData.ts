@@ -9,6 +9,15 @@ export type RequestType =
   | 'forgot_clock';
 export type RequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
 
+export const DEPARTMENTS = [
+  'Хамгаалагч',
+  'Ахлах',
+  'Оператор',
+  'Хүний нөөц',
+  'Санхүү',
+  'Удирдлага',
+] as const;
+
 export interface WorkLocation {
   id: string;
   name: string;
@@ -36,13 +45,14 @@ export interface Employee {
   phone: string;
   position: string;
   department: string;
-  role: 'employee' | 'manager' | 'hr' | 'admin';
+  role: 'employee' | 'manager' | 'finance' | 'hr' | 'admin';
   baseSalary: number;
   allowances: number;
   remoteAllowed: boolean;
   leaveBalance: number;
   active: boolean;
   shiftId: string;
+  workLocationIds?: string[];
 }
 
 export interface AttendanceRecord {

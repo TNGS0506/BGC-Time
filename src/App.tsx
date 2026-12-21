@@ -12,6 +12,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   limit,
   onSnapshot,
   query,
@@ -19,8 +20,9 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
-import { KeyRound, LogOut, Moon, Sun, X } from 'lucide-react';
+import { KeyRound, LogOut, Menu, Moon, Sun, UserCircle2, X } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ClockView, HistoryView } from './components/ClockAndHistory';
 import { LoginGate } from './components/LoginGate';
@@ -40,6 +42,7 @@ import {
   WorkLocation,
   WorkRequest,
   downloadCsv,
+  formatMnt,
   formatUbTime,
 } from './data/timelyData';
 import {
@@ -52,6 +55,7 @@ import {
   handleFirestoreError,
   phoneToAuthEmail,
 } from './lib/firebase';
+import { SalaryImportRow } from './lib/payrollExcel';
 
 type MainView = 'clock' | 'history' | 'requests' | 'payroll' | 'admin';
 
@@ -72,6 +76,11 @@ interface PendingOfflineClockIn {
 }
 
 const OFFLINE_QUEUE_KEY = 'bgc_time_offline_queue_v1';
+const IDLE_TIMEOUT_MS = 3 * 60 * 1000;
+const IDLE_WARNING_MS = 30 * 1000;
+const SESSION_HEARTBEAT_MS = 20 * 1000;
+const LAST_ACTIVITY_KEY = 'bgc_time_last_activity';
+const FRESH_LOGIN_KEY = 'bgc_time_fresh_login';
 
 function ubTodayDateStr(): string {
   return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -113,6 +122,10 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [userRole, setUserRole] = useState<'employee' | 'manager' | 'finance' | 'admin'>('employee');
+  const isStaff = isAdmin || userRole === 'manager';
+  const isFinance = !isAdmin && userRole === 'finance';
+  const canViewDirectory = isStaff || isFinance;
   const [profileReady, setProfileReady] = useState(false);
   const [profileTrigger, setProfileTrigger] = useState(0);
   const [loginExternalError, setLoginExternalError] = useState<string | null>(null);
@@ -131,10 +144,23 @@ export default function App() {
   const [settings, setSettings] = useState<OrgSettings>(INITIAL_ORG_SETTINGS);
 
   const [showPassModal, setShowPassModal] = useState(false);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
+  const [idleWarningSec, setIdleWarningSec] = useState<number | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const localeRef = useRef<Locale>(locale);
+  const lastActivityRef = useRef<number>(Date.now());
+  const lastHeartbeatRef = useRef<number>(0);
+  const sessionDirtyRef = useRef<boolean>(false);
+  const signingOutRef = useRef<boolean>(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passBusy, setPassBusy] = useState(false);
   const [passFeedback, setPassFeedback] = useState<{ text: string; error: boolean } | null>(null);
+
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -149,6 +175,24 @@ export default function App() {
     localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
   }, [offlineQueue]);
 
+  useEffect(() => {
+    if (!showMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setShowMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showMenu]);
+
   // 1. Auth listener (mandatory login gate)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -156,6 +200,7 @@ export default function App() {
       setAuthReady(true);
       if (!user) {
         setIsAdmin(false);
+        setUserRole('employee');
         setProfileReady(false);
         setOwnProfile(null);
         setEmployees([]);
@@ -167,10 +212,43 @@ export default function App() {
         setAuditLogs([]);
         setDbBanner(null);
         setShowPassModal(false);
+        setShowAccountModal(false);
+        setShowMenu(false);
+        setIdleWarningSec(null);
+        signingOutRef.current = false;
       }
     });
     return () => unsub();
   }, []);
+
+  const endSessionAndSignOut = async (message?: string) => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    const activeUid = auth.currentUser?.uid;
+    try {
+      localStorage.removeItem(LAST_ACTIVITY_KEY);
+      sessionStorage.removeItem(FRESH_LOGIN_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setIdleWarningSec(null);
+    setDbBanner(null);
+    if (message) {
+      setLoginExternalError(message);
+    }
+    if (activeUid) {
+      try {
+        await deleteDoc(doc(db, 'sessions', activeUid));
+      } catch {
+        // Best-effort cleanup if offline or already expired
+      }
+    }
+    try {
+      await signOut(auth);
+    } finally {
+      signingOutRef.current = false;
+    }
+  };
 
   // 2. Verify signed-in user belongs to the company (created by admin or initial bootstrap)
   useEffect(() => {
@@ -198,14 +276,105 @@ export default function App() {
         const userSnap = await getDoc(doc(db, 'users', uid));
         if (!userSnap.exists()) {
           if (!cancelled) {
-            setLoginExternalError(
-              locale === 'mn'
+            await endSessionAndSignOut(
+              localeRef.current === 'mn'
                 ? 'Энэ бүртгэлийг компанийн админ идэвхжүүлээгүй байна. Админтай холбогдоно уу.'
                 : 'This account has not been activated by your company admin.',
             );
           }
-          await signOut(auth);
           return;
+        }
+
+        const isFreshLogin = (() => {
+          try {
+            const flag = sessionStorage.getItem(FRESH_LOGIN_KEY) === '1';
+            sessionStorage.removeItem(FRESH_LOGIN_KEY);
+            return flag;
+          } catch {
+            return false;
+          }
+        })();
+
+        // Validate or initialize backend /sessions/{uid} before reading protected company data
+        const sessionRef = doc(db, 'sessions', uid);
+        const nowMs = Date.now();
+        if (isFreshLogin) {
+          let existingSession = false;
+          try {
+            const snap = await getDocFromServer(sessionRef);
+            existingSession = snap.exists();
+          } catch {
+            const snap = await getDoc(sessionRef).catch(() => null);
+            existingSession = Boolean(snap?.exists());
+          }
+          if (existingSession) {
+            await updateDoc(sessionRef, {
+              lastActiveAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(sessionRef, {
+              userId: uid,
+              createdAt: serverTimestamp(),
+              lastActiveAt: serverTimestamp(),
+            });
+          }
+          lastActivityRef.current = nowMs;
+          lastHeartbeatRef.current = nowMs;
+          sessionDirtyRef.current = false;
+          try {
+            localStorage.setItem(LAST_ACTIVITY_KEY, String(nowMs));
+          } catch {
+            // Ignore storage errors
+          }
+        } else {
+          let localLastMs = 0;
+          try {
+            localLastMs = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0);
+          } catch {
+            localLastMs = 0;
+          }
+          let sessionSnap;
+          try {
+            sessionSnap = await getDocFromServer(sessionRef);
+          } catch {
+            sessionSnap = await getDoc(sessionRef);
+          }
+
+          let expired = !sessionSnap.exists();
+          if (sessionSnap.exists()) {
+            const rawLast = sessionSnap.data().lastActiveAt;
+            const serverLastMs = rawLast instanceof Timestamp ? rawLast.toMillis() : 0;
+            const effectiveLastMs = Math.min(
+              serverLastMs > 0 ? serverLastMs : localLastMs,
+              localLastMs > 0 ? localLastMs : serverLastMs,
+            );
+            if (!effectiveLastMs || nowMs - effectiveLastMs >= IDLE_TIMEOUT_MS) {
+              expired = true;
+            }
+          }
+
+          if (expired) {
+            if (!cancelled) {
+              await endSessionAndSignOut(
+                localeRef.current === 'mn'
+                  ? 'Та 3 минут идэвхгүй байсан тул системээс автоматаар гарлаа. Дахин нэвтэрнэ үү.'
+                  : 'You were signed out after 3 minutes of inactivity. Please sign in again.',
+              );
+            }
+            return;
+          }
+
+          await updateDoc(sessionRef, {
+            lastActiveAt: serverTimestamp(),
+          });
+          lastActivityRef.current = nowMs;
+          lastHeartbeatRef.current = nowMs;
+          sessionDirtyRef.current = false;
+          try {
+            localStorage.setItem(LAST_ACTIVITY_KEY, String(nowMs));
+          } catch {
+            // Ignore storage errors
+          }
         }
 
         let phoneVal = '';
@@ -222,19 +391,28 @@ export default function App() {
         const isUserActive = d.active !== false;
         if (!isUserActive && !adminFlag) {
           if (!cancelled) {
-            setLoginExternalError(
-              locale === 'mn'
+            await endSessionAndSignOut(
+              localeRef.current === 'mn'
                 ? 'Таны бүртгэлийг түр хаасан байна.'
                 : 'Your account has been deactivated by your company admin.',
             );
           }
-          await signOut(auth);
           return;
         }
 
         if (!cancelled) {
+          const resolvedRole: 'employee' | 'manager' | 'finance' | 'admin' = adminFlag
+            ? 'admin'
+            : d.role === 'manager'
+            ? 'manager'
+            : d.role === 'finance'
+            ? 'finance'
+            : 'employee';
+          const canAccessAdmin =
+            adminFlag || resolvedRole === 'manager' || resolvedRole === 'finance';
           setIsAdmin(adminFlag);
-          if (adminFlag) {
+          setUserRole(resolvedRole);
+          if (canAccessAdmin) {
             setView('admin');
           } else {
             setView((prev) => (prev === 'admin' ? 'clock' : prev));
@@ -247,13 +425,16 @@ export default function App() {
             phone: phoneVal || displayIdentifier(firebaseUser),
             position: String(d.position ?? 'Ажилтан'),
             department: String(d.department ?? 'Үйл ажиллагаа'),
-            role: d.role === 'admin' ? 'admin' : 'employee',
+            role: resolvedRole,
             baseSalary: Number(d.baseSalary ?? 2800000),
             allowances: Number(d.allowances ?? 0),
             remoteAllowed: Boolean(d.remoteAllowed),
             leaveBalance: Number(d.leaveBalance ?? 15),
             active: isUserActive,
             shiftId: INITIAL_SHIFTS[0].id,
+            workLocationIds: Array.isArray(d.workLocationIds)
+              ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+              : [],
           });
           setLoginExternalError(null);
           setProfileReady(true);
@@ -274,7 +455,131 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, profileTrigger, locale]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, firebaseUser, profileTrigger]);
+
+  // 2b. Backend-backed 3-minute inactivity timer + throttled session heartbeat + cross-tab sync
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profileReady) return;
+    const uid = firebaseUser.uid;
+    let lastLocalWrite = 0;
+
+    const expiredMessage = () =>
+      localeRef.current === 'mn'
+        ? 'Та 3 минут идэвхгүй байсан тул системээс автоматаар гарлаа. Дахин нэвтэрнэ үү.'
+        : 'You were signed out after 3 minutes of inactivity. Please sign in again.';
+
+    const sendHeartbeat = () => {
+      if (signingOutRef.current) return;
+      const now = Date.now();
+      sessionDirtyRef.current = false;
+      lastHeartbeatRef.current = now;
+      const sessionRef = doc(db, 'sessions', uid);
+      void updateDoc(sessionRef, { lastActiveAt: serverTimestamp() }).catch(async (err) => {
+        if (signingOutRef.current) return;
+        const code =
+          err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if (code === 'not-found') {
+          try {
+            await setDoc(sessionRef, {
+              userId: uid,
+              createdAt: serverTimestamp(),
+              lastActiveAt: serverTimestamp(),
+            });
+          } catch {
+            // Will expire naturally on next check
+          }
+        } else if (code === 'permission-denied') {
+          void endSessionAndSignOut(expiredMessage());
+        }
+      });
+    };
+
+    const recordActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+        void endSessionAndSignOut(expiredMessage());
+        return;
+      }
+      lastActivityRef.current = now;
+      sessionDirtyRef.current = true;
+      setIdleWarningSec((prev) => (prev !== null ? null : prev));
+      if (now - lastLocalWrite >= 1000) {
+        lastLocalWrite = now;
+        try {
+          localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      if (now - lastHeartbeatRef.current >= SESSION_HEARTBEAT_MS) {
+        sendHeartbeat();
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible' || signingOutRef.current) return;
+      const now = Date.now();
+      if (now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+        void endSessionAndSignOut(expiredMessage());
+        return;
+      }
+      sendHeartbeat();
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LAST_ACTIVITY_KEY && e.newValue) {
+        const remoteMs = Number(e.newValue);
+        if (remoteMs > lastActivityRef.current) {
+          lastActivityRef.current = remoteMs;
+          setIdleWarningSec(null);
+        }
+      } else if (e.key === LAST_ACTIVITY_KEY && e.newValue === null) {
+        void endSessionAndSignOut();
+      }
+    };
+
+    const events: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'mousemove',
+      'scroll',
+      'touchstart',
+    ];
+    events.forEach((evt) => window.addEventListener(evt, recordActivity, { passive: true }));
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('storage', onStorage);
+
+    const intervalId = window.setInterval(() => {
+      if (signingOutRef.current) return;
+      const now = Date.now();
+      const idleMs = now - lastActivityRef.current;
+
+      if (idleMs >= IDLE_TIMEOUT_MS) {
+        void endSessionAndSignOut(expiredMessage());
+        return;
+      }
+
+      const remainingMs = IDLE_TIMEOUT_MS - idleMs;
+      if (remainingMs <= IDLE_WARNING_MS) {
+        setIdleWarningSec(Math.ceil(remainingMs / 1000));
+      } else {
+        setIdleWarningSec((prev) => (prev !== null ? null : prev));
+      }
+
+      if (sessionDirtyRef.current && now - lastHeartbeatRef.current >= SESSION_HEARTBEAT_MS) {
+        sendHeartbeat();
+      }
+    }, 1000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, recordActivity));
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('storage', onStorage);
+      window.clearInterval(intervalId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, firebaseUser, profileReady]);
 
   // 3. Real-time Firestore subscriptions (strictly gated on authReady && firebaseUser && profileReady)
   useEffect(() => {
@@ -283,14 +588,59 @@ export default function App() {
     const unsubs: (() => void)[] = [];
 
     const onSubError = (err: unknown, path: string) => {
+      if (signingOutRef.current) return;
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const isPermErr = code === 'permission-denied' || rawMsg.includes('Missing or insufficient permissions');
+
+      if (isPermErr) {
+        void (async () => {
+          try {
+            const sessionSnap = await getDocFromServer(doc(db, 'sessions', uid));
+            if (!sessionSnap.exists()) {
+              await endSessionAndSignOut(
+                localeRef.current === 'mn'
+                  ? 'Таны сессийн хугацаа дууссан байна. Дахин нэвтэрнэ үү.'
+                  : 'Your session has expired. Please sign in again.',
+              );
+              return;
+            }
+            const rawLast = sessionSnap.data().lastActiveAt;
+            const serverLastMs = rawLast instanceof Timestamp ? rawLast.toMillis() : 0;
+            if (!serverLastMs || Date.now() - serverLastMs >= IDLE_TIMEOUT_MS) {
+              await endSessionAndSignOut(
+                localeRef.current === 'mn'
+                  ? 'Та 3 минут идэвхгүй байсан тул системээс автоматаар гарлаа. Дахин нэвтэрнэ үү.'
+                  : 'You were signed out after 3 minutes of inactivity. Please sign in again.',
+              );
+              return;
+            }
+          } catch {
+            // Fall through to report actual Firestore error
+          }
+          if (signingOutRef.current) return;
+          try {
+            handleFirestoreError(err, OperationType.LIST, path);
+          } catch (wrapped) {
+            if (!signingOutRef.current) {
+              setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+            }
+          }
+        })();
+        return;
+      }
+
       try {
         handleFirestoreError(err, OperationType.LIST, path);
       } catch (wrapped) {
-        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+        if (!signingOutRef.current) {
+          setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+        }
       }
     };
 
-    const locQuery = isAdmin
+    const locQuery = canViewDirectory
       ? query(collection(db, 'locations'), limit(100))
       : query(collection(db, 'locations'), where('active', '==', true), limit(100));
     unsubs.push(
@@ -315,7 +665,7 @@ export default function App() {
       ),
     );
 
-    const attQuery = isAdmin
+    const attQuery = canViewDirectory
       ? query(collection(db, 'attendance'), limit(200))
       : query(collection(db, 'attendance'), where('userId', '==', uid), limit(200));
     unsubs.push(
@@ -359,7 +709,7 @@ export default function App() {
       ),
     );
 
-    const reqQuery = isAdmin
+    const reqQuery = canViewDirectory
       ? query(collection(db, 'requests'), limit(200))
       : query(collection(db, 'requests'), where('userId', '==', uid), limit(200));
     unsubs.push(
@@ -433,7 +783,7 @@ export default function App() {
       }
     })();
 
-    if (isAdmin) {
+    if (canViewDirectory) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'users'), limit(200)),
@@ -441,6 +791,14 @@ export default function App() {
             setEmployees(
               snap.docs.map((docSnap) => {
                 const d = docSnap.data();
+                const empRole: 'employee' | 'manager' | 'finance' | 'admin' =
+                  d.role === 'admin'
+                    ? 'admin'
+                    : d.role === 'manager'
+                    ? 'manager'
+                    : d.role === 'finance'
+                    ? 'finance'
+                    : 'employee';
                 return {
                   id: docSnap.id,
                   code: String(d.code ?? 'BGC-000'),
@@ -449,13 +807,16 @@ export default function App() {
                   phone: '',
                   position: String(d.position ?? 'Ажилтан'),
                   department: String(d.department ?? 'Үйл ажиллагаа'),
-                  role: d.role === 'admin' ? 'admin' : 'employee',
+                  role: empRole,
                   baseSalary: Number(d.baseSalary ?? 2800000),
                   allowances: Number(d.allowances ?? 0),
                   remoteAllowed: Boolean(d.remoteAllowed),
                   leaveBalance: Number(d.leaveBalance ?? 15),
                   active: d.active !== false,
                   shiftId: INITIAL_SHIFTS[0].id,
+                  workLocationIds: Array.isArray(d.workLocationIds)
+                    ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+                    : [],
                 };
               }),
             );
@@ -490,7 +851,7 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, firebaseUser, profileReady, isAdmin]);
+  }, [authReady, firebaseUser, profileReady, canViewDirectory]);
 
   // Hydrate admin-only employee phone numbers from isolated private/info subcollection
   const employeeIdsKey = useMemo(
@@ -498,7 +859,7 @@ export default function App() {
     [employees],
   );
   useEffect(() => {
-    if (!isAdmin || !profileReady || !employeeIdsKey) return;
+    if (!canViewDirectory || !profileReady || !employeeIdsKey) return;
     let cancelled = false;
     const missing = employees
       .map((e) => e.id)
@@ -526,7 +887,7 @@ export default function App() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdmin, profileReady, employeeIdsKey]);
+  }, [canViewDirectory, profileReady, employeeIdsKey]);
 
   const records = useMemo<AttendanceRecord[]>(() => {
     const queuedMapped: AttendanceRecord[] = offlineQueue.map((q) => ({
@@ -561,9 +922,15 @@ export default function App() {
       fullName: firebaseUser?.displayName || displayIdentifier(firebaseUser) || 'Employee',
       email: '',
       phone: displayIdentifier(firebaseUser),
-      position: isAdmin ? 'Системийн админ' : 'Ажилтан',
+      position: isAdmin
+        ? 'Системийн админ'
+        : userRole === 'manager'
+        ? 'Менежер'
+        : userRole === 'finance'
+        ? 'Санхүүгийн ажилтан'
+        : 'Ажилтан',
       department: 'Үйл ажиллагаа',
-      role: isAdmin ? 'admin' : 'employee',
+      role: userRole,
       baseSalary: 2800000,
       allowances: 200000,
       remoteAllowed: isAdmin,
@@ -571,7 +938,7 @@ export default function App() {
       active: true,
       shiftId: INITIAL_SHIFTS[0].id,
     };
-  }, [ownProfile, employees, firebaseUser, isAdmin]);
+  }, [ownProfile, employees, firebaseUser, isAdmin, userRole]);
 
   const employeeDirectory = useMemo<Employee[]>(() => {
     const list = employees.length > 0 ? employees : [currentEmployee];
@@ -585,7 +952,7 @@ export default function App() {
   const activeShift = INITIAL_SHIFTS[0];
 
   const writeAuditLog = async (entity: string, action: string, detail: string) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!canViewDirectory || !firebaseUser) return;
     const id = `aud-${Date.now()}`;
     try {
       await setDoc(doc(db, 'auditLogs', id), {
@@ -823,7 +1190,7 @@ export default function App() {
     status: 'approved' | 'rejected',
     comment: string,
   ) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     const target = requests.find((r) => r.id === id);
     try {
       await updateDoc(doc(db, 'requests', id), {
@@ -857,7 +1224,7 @@ export default function App() {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-        } else if (target.type === 'leave_annual') {
+        } else if (target.type === 'leave_annual' && isAdmin) {
           const empSnap = await getDoc(doc(db, 'users', target.userId));
           if (empSnap.exists()) {
             const curBal = Number(empSnap.data().leaveBalance ?? 15);
@@ -897,7 +1264,7 @@ export default function App() {
     lng: number;
     radiusMeters: number;
   }) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     const id = `loc-${Date.now()}`;
     try {
       await setDoc(doc(db, 'locations', id), {
@@ -918,7 +1285,7 @@ export default function App() {
   };
 
   const handleDeleteLocation = async (id: string) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     try {
       await deleteDoc(doc(db, 'locations', id));
       await writeAuditLog('locations', 'delete', `Removed location ${id}`);
@@ -932,7 +1299,7 @@ export default function App() {
   };
 
   const handleSeedDefaultLocations = async () => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     for (const loc of INITIAL_LOCATIONS) {
       await handleAddLocation({
         name: loc.name,
@@ -947,7 +1314,17 @@ export default function App() {
   const handleAddEmployee = async (
     emp: Omit<Employee, 'id'> & { initialPassword: string },
   ): Promise<{ ok: boolean; message?: string; phone?: string }> => {
-    if (!isAdmin) return { ok: false, message: 'Admin access required.' };
+    if (!isStaff) return { ok: false, message: 'Admin or manager access required.' };
+    // Enforce server rule on client too: managers can strictly create employee accounts only.
+    const targetRole: 'employee' | 'manager' | 'finance' | 'admin' = isAdmin
+      ? emp.role === 'admin'
+        ? 'admin'
+        : emp.role === 'manager'
+        ? 'manager'
+        : emp.role === 'finance'
+        ? 'finance'
+        : 'employee'
+      : 'employee';
     const formattedPhone = formatPhoneDisplay(emp.phone);
     let newUid = '';
 
@@ -985,36 +1362,230 @@ export default function App() {
     }
 
     try {
-      await setDoc(doc(db, 'users', newUid), {
+      // Single atomic writeBatch so manager rules (existsAfter + getAfter role == 'employee') succeed.
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'users', newUid), {
         uid: newUid,
         displayName: emp.fullName.slice(0, 100),
         code: emp.code.slice(0, 32),
-        role: emp.role === 'admin' ? 'admin' : 'employee',
+        role: targetRole,
         department: emp.department.slice(0, 80),
         position: emp.position.slice(0, 80),
-        baseSalary: emp.baseSalary,
-        allowances: emp.allowances,
+        baseSalary: Math.max(0, Math.min(100000000, emp.baseSalary)),
+        allowances: Math.max(0, Math.min(50000000, emp.allowances)),
         remoteAllowed: emp.remoteAllowed,
-        leaveBalance: emp.leaveBalance,
+        leaveBalance: Math.max(0, Math.min(120, emp.leaveBalance)),
         active: emp.active,
+        workLocationIds: Array.isArray(emp.workLocationIds)
+          ? emp.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 30)
+          : [],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      await setDoc(doc(db, 'users', newUid, 'private', 'info'), {
+      batch.set(doc(db, 'users', newUid, 'private', 'info'), {
         ownerId: newUid,
         email: '',
         phone: formattedPhone.slice(0, 40),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (isAdmin && targetRole === 'admin') {
+        batch.set(doc(db, 'admins', newUid), {
+          uid: newUid,
+          grantedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       setEmployeePhones((prev) => ({ ...prev, [newUid]: formattedPhone }));
-      await writeAuditLog('users', 'create', `Created employee login ${emp.fullName} (${formattedPhone})`);
+      await writeAuditLog(
+        'users',
+        'create',
+        `Created ${targetRole} login ${emp.fullName} (${formattedPhone})`,
+      );
       return { ok: true, phone: formattedPhone };
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.CREATE, `users/${newUid}`);
       } catch (wrapped) {
         return { ok: false, message: wrapped instanceof Error ? wrapped.message : String(wrapped) };
+      }
+    }
+  };
+
+  const handleUpdateEmployee = async (
+    empId: string,
+    updates: {
+      fullName: string;
+      department: string;
+      position: string;
+      role: 'employee' | 'manager' | 'finance' | 'admin';
+      baseSalary: number;
+      allowances: number;
+      leaveBalance: number;
+      remoteAllowed: boolean;
+      active: boolean;
+      phone: string;
+      workLocationIds: string[];
+    },
+  ): Promise<{ ok: boolean; message?: string }> => {
+    if (!isAdmin || !firebaseUser) {
+      return { ok: false, message: 'Admin access required.' };
+    }
+    const isSelf = empId === firebaseUser.uid;
+    const nextRole: 'employee' | 'manager' | 'finance' | 'admin' = isSelf ? 'admin' : updates.role;
+    const nextActive = isSelf ? true : updates.active;
+    const nextLocationIds = Array.isArray(updates.workLocationIds)
+      ? updates.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 30)
+      : [];
+    const formattedPhone = updates.phone.trim() ? formatPhoneDisplay(updates.phone) : '';
+    const trimmedName = updates.fullName.trim();
+    if (!trimmedName) {
+      return {
+        ok: false,
+        message: locale === 'mn' ? 'Овог, нэрээ оруулна уу.' : 'Full name is required.',
+      };
+    }
+
+    try {
+      const existingTarget = employeeDirectory.find((e) => e.id === empId);
+      const userRef = doc(db, 'users', empId);
+      // Salaries (baseSalary & allowances) are strictly edited by Finance per Firestore rules.
+      await updateDoc(userRef, {
+        displayName: trimmedName.slice(0, 100),
+        department: updates.department.trim().slice(0, 80),
+        position: updates.position.trim().slice(0, 80),
+        role: nextRole,
+        leaveBalance: Math.max(0, Math.min(120, Number(updates.leaveBalance) || 0)),
+        remoteAllowed: Boolean(updates.remoteAllowed),
+        active: Boolean(nextActive),
+        workLocationIds: nextLocationIds,
+        updatedAt: serverTimestamp(),
+      });
+
+      const privRef = doc(db, 'users', empId, 'private', 'info');
+      const privSnap = await getDoc(privRef);
+      if (privSnap.exists()) {
+        const curPhone = String(privSnap.data().phone ?? '');
+        if (formattedPhone !== curPhone) {
+          await updateDoc(privRef, {
+            phone: formattedPhone.slice(0, 40),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else if (formattedPhone) {
+        await setDoc(privRef, {
+          ownerId: empId,
+          email: '',
+          phone: formattedPhone.slice(0, 40),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // Sync /admins/{empId} marker for authoritative role checks
+      const adminRef = doc(db, 'admins', empId);
+      const adminSnap = await getDoc(adminRef);
+      if (nextRole === 'admin' && !adminSnap.exists()) {
+        await setDoc(adminRef, {
+          uid: empId,
+          grantedAt: serverTimestamp(),
+        });
+      } else if (nextRole !== 'admin' && adminSnap.exists() && !isSelf) {
+        await deleteDoc(adminRef);
+      }
+
+      if (formattedPhone) {
+        setEmployeePhones((prev) => ({ ...prev, [empId]: formattedPhone }));
+      }
+      if (isSelf) {
+        setOwnProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                fullName: trimmedName.slice(0, 100),
+                department: updates.department.trim().slice(0, 80),
+                position: updates.position.trim().slice(0, 80),
+                phone: formattedPhone || prev.phone,
+                baseSalary: Math.max(0, Math.min(100000000, Number(updates.baseSalary) || 0)),
+                allowances: Math.max(0, Math.min(50000000, Number(updates.allowances) || 0)),
+                leaveBalance: Math.max(0, Math.min(120, Number(updates.leaveBalance) || 0)),
+                remoteAllowed: Boolean(updates.remoteAllowed),
+                workLocationIds: nextLocationIds,
+              }
+            : prev,
+        );
+      }
+      await writeAuditLog(
+        'users',
+        'update',
+        `Updated ${trimmedName} (role: ${existingTarget?.role ?? '?'} -> ${nextRole}, active: ${nextActive})`,
+      );
+      return { ok: true };
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${empId}`);
+      } catch (wrapped) {
+        return { ok: false, message: wrapped instanceof Error ? wrapped.message : String(wrapped) };
+      }
+    }
+  };
+
+  const handleImportSalaries = async (
+    updates: SalaryImportRow[],
+  ): Promise<{ ok: boolean; updated: number; message?: string }> => {
+    if (!isFinance || !firebaseUser) {
+      return {
+        ok: false,
+        updated: 0,
+        message:
+          locale === 'mn'
+            ? 'Зөвхөн Санхүүгийн эрхтэй хэрэглэгч цалин шинэчлэх боломжтой.'
+            : 'Only Finance accounts can modify salary values.',
+      };
+    }
+    const valid = updates.filter((u) => u.changed && u.empId);
+    if (valid.length === 0) return { ok: true, updated: 0 };
+
+    try {
+      const chunkSize = 400;
+      for (let i = 0; i < valid.length; i += chunkSize) {
+        const batch = writeBatch(db);
+        for (const item of valid.slice(i, i + chunkSize)) {
+          batch.update(doc(db, 'users', item.empId), {
+            baseSalary: Math.max(0, Math.min(100000000, Math.round(item.newBaseSalary))),
+            allowances: Math.max(0, Math.min(50000000, Math.round(item.newAllowances))),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+      const selfUpdate = valid.find((u) => u.empId === firebaseUser.uid);
+      if (selfUpdate) {
+        setOwnProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                baseSalary: Math.max(0, Math.min(100000000, Math.round(selfUpdate.newBaseSalary))),
+                allowances: Math.max(0, Math.min(50000000, Math.round(selfUpdate.newAllowances))),
+              }
+            : prev,
+        );
+      }
+      await writeAuditLog(
+        'payroll',
+        'import',
+        `Imported Excel salary updates for ${valid.length} employee(s)`,
+      );
+      return { ok: true, updated: valid.length };
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, 'users (salary import)');
+      } catch (wrapped) {
+        return {
+          ok: false,
+          updated: 0,
+          message: wrapped instanceof Error ? wrapped.message : String(wrapped),
+        };
       }
     }
   };
@@ -1043,7 +1614,7 @@ export default function App() {
   };
 
   const handlePostAnnouncement = async (title: string, body: string) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     const id = `ann-${Date.now()}`;
     try {
       await setDoc(doc(db, 'announcements', id), {
@@ -1090,7 +1661,7 @@ export default function App() {
   };
 
   const handleManualAddRecord = async (userId: string, workDate: string, note: string) => {
-    if (!isAdmin || !firebaseUser) return;
+    if (!isStaff || !firebaseUser) return;
     const emp = employeeDirectory.find((e) => e.id === userId);
     const id = `att-man-${Date.now()}`;
     const baseLoc = locations[0];
@@ -1223,15 +1794,31 @@ export default function App() {
     );
   }
 
+  const roleLabel =
+    userRole === 'admin'
+      ? locale === 'mn' ? 'Админ' : 'Admin'
+      : userRole === 'manager'
+      ? locale === 'mn' ? 'Менежер' : 'Manager'
+      : userRole === 'finance'
+      ? locale === 'mn' ? 'Санхүү' : 'Finance'
+      : locale === 'mn' ? 'Ажилтан' : 'Employee';
+
   const navLinks: { id: MainView; label: string }[] = [
     { id: 'clock', label: t.navClock },
     { id: 'history', label: t.navHistory },
     { id: 'requests', label: t.navRequests },
     { id: 'payroll', label: t.navPayroll },
-    ...(isAdmin ? [{ id: 'admin' as const, label: t.navAdmin }] : []),
+    ...(canViewDirectory
+      ? [
+          {
+            id: 'admin' as const,
+            label: isFinance ? (locale === 'mn' ? 'Цалин / Санхүү' : 'Finance') : t.navAdmin,
+          },
+        ]
+      : []),
   ];
 
-  const activeView: MainView = view === 'admin' && !isAdmin ? 'clock' : view;
+  const activeView: MainView = view === 'admin' && !canViewDirectory ? 'clock' : view;
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -1239,7 +1826,7 @@ export default function App() {
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 no-print">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <button
-            onClick={() => setView(isAdmin ? 'admin' : 'clock')}
+            onClick={() => setView(canViewDirectory ? 'admin' : 'clock')}
             className="text-xl font-bold tracking-tight text-blue-600 dark:text-blue-400 whitespace-nowrap shrink-0"
           >
             {t.brand}
@@ -1278,11 +1865,90 @@ export default function App() {
               {settings.orgName}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
-              {currentEmployee.fullName} · {displayIdentifier(firebaseUser, ownProfile?.phone)}
+              {currentEmployee.fullName} · {roleLabel} · {displayIdentifier(firebaseUser, ownProfile?.phone)}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => setShowMenu((prev) => !prev)}
+                aria-label={locale === 'mn' ? 'Цэс' : 'Menu'}
+                aria-haspopup="menu"
+                aria-expanded={showMenu}
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+
+              {showMenu && (
+                <div
+                  role="menu"
+                  className="absolute left-0 mt-2 w-48 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg py-1.5 z-40"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMenu(false);
+                      setShowAccountModal(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left"
+                  >
+                    <UserCircle2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    {locale === 'mn' ? 'Миний бүртгэл' : 'Account'}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMenu(false);
+                      setPassFeedback(null);
+                      setShowPassModal(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left"
+                  >
+                    <KeyRound className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    {locale === 'mn' ? 'Нууц үг' : 'Password'}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDark((d) => !d);
+                      setShowMenu(false);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left"
+                  >
+                    {dark ? (
+                      <Sun className="w-4 h-4 text-amber-500" />
+                    ) : (
+                      <Moon className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    )}
+                    {dark ? t.light : t.dark}
+                  </button>
+
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMenu(false);
+                      void endSessionAndSignOut();
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors text-left"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    {locale === 'mn' ? 'Гарах' : 'Sign out'}
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
               {(['mn', 'en'] as const).map((code) => (
                 <button
@@ -1298,35 +1964,35 @@ export default function App() {
                 </button>
               ))}
             </div>
-
-            <button
-              onClick={() => {
-                setPassFeedback(null);
-                setShowPassModal(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              {locale === 'mn' ? 'Нууц үг' : 'Password'}
-            </button>
-
-            <button
-              onClick={() => setDark((d) => !d)}
-              aria-label={dark ? t.light : t.dark}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-            >
-              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            <button
-              onClick={() => void signOut(auth)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              {locale === 'mn' ? 'Гарах' : 'Sign out'}
-            </button>
           </div>
         </div>
+
+        {idleWarningSec !== null && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3">
+            <span>
+              {locale === 'mn'
+                ? `Идэвхгүй байгаа тул ${idleWarningSec} секундийн дараа автоматаар гарна.`
+                : `You will be signed out in ${idleWarningSec}s due to inactivity.`}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const now = Date.now();
+                lastActivityRef.current = now;
+                sessionDirtyRef.current = true;
+                setIdleWarningSec(null);
+                try {
+                  localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+                } catch {
+                  // Ignore storage errors
+                }
+              }}
+              className="underline shrink-0 font-semibold"
+            >
+              {locale === 'mn' ? 'Үргэлжлүүлэх' : 'Stay signed in'}
+            </button>
+          </div>
+        )}
 
         {dbBanner && (
           <div className="px-4 py-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 break-words flex items-center justify-between gap-3">
@@ -1386,9 +2052,12 @@ export default function App() {
               />
             )}
 
-            {activeView === 'admin' && isAdmin && (
+            {activeView === 'admin' && canViewDirectory && (
               <AdminDashboard
                 locale={locale}
+                isAdmin={isAdmin}
+                userRole={userRole}
+                currentUserId={firebaseUser.uid}
                 employees={employeeDirectory}
                 records={records}
                 requests={requests}
@@ -1398,6 +2067,8 @@ export default function App() {
                 auditLogs={auditLogs}
                 settings={settings}
                 onAddEmployee={handleAddEmployee}
+                onUpdateEmployee={handleUpdateEmployee}
+                onImportSalaries={handleImportSalaries}
                 onToggleRemote={(empId) => void handleToggleRemote(empId)}
                 onDecideRequest={(id, status, comment) =>
                   void handleDecideRequest(id, status, comment)
@@ -1416,6 +2087,144 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Account Information Modal */}
+      {showAccountModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+          onClick={() => setShowAccountModal(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-full bg-blue-600/10 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <UserCircle2 className="w-6 h-6" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate">
+                    {currentEmployee.fullName}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    {displayIdentifier(firebaseUser, ownProfile?.phone)}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowAccountModal(false)}
+                aria-label="Close"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {[
+                {
+                  label: locale === 'mn' ? 'Эрхийн түвшин' : 'Role',
+                  value: roleLabel,
+                },
+                {
+                  label: locale === 'mn' ? 'Ажилтны код' : 'Employee code',
+                  value: currentEmployee.code,
+                  mono: true,
+                },
+                {
+                  label: locale === 'mn' ? 'Утасны дугаар' : 'Login phone',
+                  value: displayIdentifier(firebaseUser, ownProfile?.phone),
+                  mono: true,
+                },
+                {
+                  label: locale === 'mn' ? 'Хэлтэс' : 'Department',
+                  value: currentEmployee.department,
+                },
+                {
+                  label: locale === 'mn' ? 'Албан тушаал' : 'Position',
+                  value: currentEmployee.position,
+                },
+                {
+                  label: locale === 'mn' ? 'Ажиллах байршил' : 'Work locations',
+                  value: (() => {
+                    const ids = currentEmployee.workLocationIds;
+                    if (!ids || ids.length === 0) {
+                      return locale === 'mn' ? 'Бүх байршил' : 'All locations';
+                    }
+                    const names = locations.filter((l) => ids.includes(l.id)).map((l) => l.name);
+                    return names.length > 0
+                      ? names.join(', ')
+                      : locale === 'mn' ? 'Бүх байршил' : 'All locations';
+                  })(),
+                },
+                {
+                  label: locale === 'mn' ? 'Үндсэн цалин' : 'Base salary',
+                  value: formatMnt(currentEmployee.baseSalary),
+                  mono: true,
+                },
+                {
+                  label: locale === 'mn' ? 'Нэмэгдэл' : 'Allowances',
+                  value: formatMnt(currentEmployee.allowances),
+                  mono: true,
+                },
+                {
+                  label: locale === 'mn' ? 'Ээлжийн амралтын үлдэгдэл' : 'Leave balance',
+                  value: `${currentEmployee.leaveBalance} ${locale === 'mn' ? 'өдөр' : 'days'}`,
+                  mono: true,
+                },
+                {
+                  label: locale === 'mn' ? 'Зайнаас бүртгүүлэх' : 'Remote clock-in',
+                  value: currentEmployee.remoteAllowed
+                    ? locale === 'mn' ? 'Зөвшөөрсөн' : 'Allowed'
+                    : locale === 'mn' ? 'Зөвхөн оффис' : 'Office only',
+                },
+                {
+                  label: locale === 'mn' ? 'Төлөв' : 'Status',
+                  value: currentEmployee.active
+                    ? locale === 'mn' ? 'Идэвхтэй' : 'Active'
+                    : locale === 'mn' ? 'Идэвхгүй' : 'Inactive',
+                },
+              ].map((row) => (
+                <div key={row.label} className="flex items-center justify-between gap-4 px-3.5 py-2.5">
+                  <span className="text-slate-500 dark:text-slate-400">{row.label}</span>
+                  <span
+                    className={`font-medium text-slate-900 dark:text-white text-right ${
+                      row.mono ? 'font-mono-num' : ''
+                    }`}
+                  >
+                    {row.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                onClick={() => {
+                  setShowAccountModal(false);
+                  setPassFeedback(null);
+                  setShowPassModal(true);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {locale === 'mn' ? 'Нууц үг солих' : 'Change password'}
+              </button>
+              <button
+                onClick={() => {
+                  setShowAccountModal(false);
+                  void endSessionAndSignOut();
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                {locale === 'mn' ? 'Гарах / Өөр эрхээр' : 'Sign out / Switch'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Change Password Modal */}
       {showPassModal && (
@@ -1488,7 +2297,7 @@ export default function App() {
       {/* Mobile Bottom Tab Bar */}
       <nav
         className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid ${
-          isAdmin ? 'grid-cols-5' : 'grid-cols-4'
+          canViewDirectory ? 'grid-cols-5' : 'grid-cols-4'
         } h-16 no-print`}
       >
         {navLinks.map((link) => (

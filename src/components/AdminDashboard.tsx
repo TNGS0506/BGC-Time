@@ -1,14 +1,18 @@
-import { useState } from 'react';
+import { ChangeEvent, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   KeyRound,
+  Lock,
+  Pencil,
   Plus,
   Printer,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -17,10 +21,17 @@ import {
   isValidPhoneInput,
 } from '../lib/firebase';
 import {
+  SalaryImportPreview,
+  SalaryImportRow,
+  exportPayrollWorkbook,
+  parsePayrollWorkbook,
+} from '../lib/payrollExcel';
+import {
   Announcement,
   AttendanceRecord,
   AuditEntry,
   COPY,
+  DEPARTMENTS,
   Employee,
   Locale,
   OrgSettings,
@@ -47,6 +58,9 @@ type AdminSubTab =
 
 interface AdminDashboardProps {
   locale: Locale;
+  isAdmin: boolean;
+  userRole: 'employee' | 'manager' | 'finance' | 'admin';
+  currentUserId: string;
   employees: Employee[];
   records: AttendanceRecord[];
   requests: WorkRequest[];
@@ -58,6 +72,25 @@ interface AdminDashboardProps {
   onAddEmployee: (
     emp: Omit<Employee, 'id'> & { initialPassword: string },
   ) => Promise<{ ok: boolean; message?: string; phone?: string }>;
+  onUpdateEmployee: (
+    empId: string,
+    updates: {
+      fullName: string;
+      department: string;
+      position: string;
+      role: 'employee' | 'manager' | 'finance' | 'admin';
+      baseSalary: number;
+      allowances: number;
+      leaveBalance: number;
+      remoteAllowed: boolean;
+      active: boolean;
+      phone: string;
+      workLocationIds: string[];
+    },
+  ) => Promise<{ ok: boolean; message?: string }>;
+  onImportSalaries: (
+    updates: SalaryImportRow[],
+  ) => Promise<{ ok: boolean; updated: number; message?: string }>;
   onToggleRemote: (empId: string) => void;
   onDecideRequest: (id: string, status: 'approved' | 'rejected', comment: string) => void;
   onBulkApprove: () => void;
@@ -71,6 +104,9 @@ interface AdminDashboardProps {
 
 export function AdminDashboard({
   locale,
+  isAdmin,
+  userRole,
+  currentUserId,
   employees,
   records,
   requests,
@@ -80,6 +116,8 @@ export function AdminDashboard({
   auditLogs,
   settings,
   onAddEmployee,
+  onUpdateEmployee,
+  onImportSalaries,
   onToggleRemote,
   onDecideRequest,
   onBulkApprove,
@@ -90,23 +128,79 @@ export function AdminDashboard({
   onDeleteLocation,
   onSeedDefaultLocations,
 }: AdminDashboardProps) {
+  const isFinance = !isAdmin && userRole === 'finance';
+  const canExportPayrollExcel = isAdmin || userRole === 'finance';
+  const canEditPayroll = isFinance;
   const t = COPY[locale];
-  const [tab, setTab] = useState<AdminSubTab>('dashboard');
+  const [tab, setTab] = useState<AdminSubTab>(isFinance ? 'reports' : 'dashboard');
   const [newEmpName, setNewEmpName] = useState('');
   const [newEmpPhone, setNewEmpPhone] = useState('');
   const [newEmpPassword, setNewEmpPassword] = useState(() => generateTempPassword(10));
   const [showNewEmpPass, setShowNewEmpPass] = useState(true);
-  const [newEmpDept, setNewEmpDept] = useState('Инженерчлэл');
+  const [newEmpDept, setNewEmpDept] = useState<string>(DEPARTMENTS[0]);
+  const [newEmpRole, setNewEmpRole] = useState<'employee' | 'manager' | 'finance' | 'admin'>('employee');
   const [newEmpSalary, setNewEmpSalary] = useState('3000000');
   const [newEmpRemote, setNewEmpRemote] = useState(false);
+  const [newEmpLocationIds, setNewEmpLocationIds] = useState<string[]>([]);
   const [empBusy, setEmpBusy] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);
   const [issuedCreds, setIssuedCreds] = useState<{
     name: string;
     phone: string;
     password: string;
+    role: 'employee' | 'manager' | 'finance' | 'admin';
   } | null>(null);
   const [copiedCreds, setCopiedCreds] = useState(false);
+  const [editingEmp, setEditingEmp] = useState<{
+    id: string;
+    fullName: string;
+    position: string;
+    department: string;
+    role: 'employee' | 'manager' | 'finance' | 'admin';
+    baseSalary: number;
+    allowances: number;
+    leaveBalance: number;
+    remoteAllowed: boolean;
+    active: boolean;
+    phone: string;
+    workLocationIds: string[];
+  } | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const [excelBusy, setExcelBusy] = useState(false);
+  const [excelFeedback, setExcelFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const [importPreview, setImportPreview] = useState<SalaryImportPreview | null>(null);
+  const [editingSalary, setEditingSalary] = useState<{
+    emp: Employee;
+    lateMins: number;
+    otHours: number;
+    baseSalary: string;
+    allowances: string;
+  } | null>(null);
+  const [salaryBusy, setSalaryBusy] = useState(false);
+  const [salaryError, setSalaryError] = useState<string | null>(null);
+
+  const toggleLocationId = (list: string[], id: string): string[] =>
+    list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+
+  const formatEmployeeLocations = (ids?: string[]): string => {
+    if (!ids || ids.length === 0) {
+      return locale === 'mn' ? 'Бүх байршил' : 'All locations';
+    }
+    const matched = locations.filter((l) => ids.includes(l.id)).map((l) => l.name);
+    if (matched.length === 0) {
+      return locale === 'mn' ? 'Бүх байршил' : 'All locations';
+    }
+    return matched.join(', ');
+  };
+
+  const roleLabel = (role: string) => {
+    if (role === 'admin') return locale === 'mn' ? 'Админ' : 'Admin';
+    if (role === 'manager') return locale === 'mn' ? 'Менежер' : 'Manager';
+    if (role === 'finance') return locale === 'mn' ? 'Санхүү' : 'Finance';
+    return locale === 'mn' ? 'Ажилтан' : 'Employee';
+  };
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
   const [manualUser, setManualUser] = useState(employees[1]?.id ?? employees[0]?.id ?? '');
@@ -212,17 +306,105 @@ export function AdminDashboard({
     ]);
   };
 
+  const handleExportExcel = async () => {
+    if (!canExportPayrollExcel) return;
+    setExcelFeedback(null);
+    setExcelBusy(true);
+    try {
+      await exportPayrollWorkbook({
+        employees,
+        records,
+        locations,
+        settings,
+      });
+      setExcelFeedback({
+        text:
+          locale === 'mn'
+            ? 'Бүх ажилчдын цалин, ирцийн Excel (.xlsx) файл амжилттай татагдлаа.'
+            : 'Excel (.xlsx) payroll workbook exported with all employee data.',
+        error: false,
+      });
+    } catch (err) {
+      setExcelFeedback({
+        text: err instanceof Error ? err.message : 'Failed to export Excel file.',
+        error: true,
+      });
+    } finally {
+      setExcelBusy(false);
+    }
+  };
+
+  const handleSelectExcelFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !canEditPayroll) return;
+    setExcelFeedback(null);
+    setExcelBusy(true);
+    try {
+      const preview = await parsePayrollWorkbook(file, employees);
+      setImportPreview(preview);
+    } catch (err) {
+      setExcelFeedback({
+        text: err instanceof Error ? err.message : 'Failed to read Excel file.',
+        error: true,
+      });
+    } finally {
+      setExcelBusy(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importPreview || !canEditPayroll) return;
+    const toUpdate = importPreview.matched.filter((r) => r.changed);
+    if (toUpdate.length === 0) {
+      setImportPreview(null);
+      setExcelFeedback({
+        text: locale === 'mn' ? 'Өөрчлөгдсөн цалингийн утга алга байна.' : 'No salary changes detected.',
+        error: false,
+      });
+      return;
+    }
+    setExcelBusy(true);
+    try {
+      const res = await onImportSalaries(toUpdate);
+      if (!res.ok) {
+        setExcelFeedback({
+          text: res.message || 'Failed to apply salary updates.',
+          error: true,
+        });
+        return;
+      }
+      setImportPreview(null);
+      setExcelFeedback({
+        text:
+          locale === 'mn'
+            ? `${res.updated} ажилтны цалингийн мэдээлэл амжилттай шинэчлэгдлээ.`
+            : `Updated salary details for ${res.updated} employee(s).`,
+        error: false,
+      });
+    } finally {
+      setExcelBusy(false);
+    }
+  };
+
   const filteredReqs = requests.filter((r) => reqFilter === 'all' || r.status === reqFilter);
 
-  const tabs: { id: AdminSubTab; label: string }[] = [
-    { id: 'dashboard', label: locale === 'mn' ? 'Хяналт' : 'Overview' },
-    { id: 'attendance', label: locale === 'mn' ? 'Ажилчдын ирц' : 'Employee Attendance' },
-    { id: 'employees', label: t.employees },
-    { id: 'requests', label: t.requestsInbox },
-    { id: 'reports', label: t.reportsPayroll },
-    { id: 'locations', label: t.locationsAndShifts },
-    { id: 'settings', label: t.orgSettings },
-  ];
+  const tabs: { id: AdminSubTab; label: string }[] = isFinance
+    ? [
+        { id: 'reports', label: t.reportsPayroll },
+        { id: 'dashboard', label: locale === 'mn' ? 'Хяналт' : 'Overview' },
+        { id: 'attendance', label: locale === 'mn' ? 'Ажилчдын ирц' : 'Employee Attendance' },
+        { id: 'employees', label: t.employees },
+      ]
+    : [
+        { id: 'dashboard', label: locale === 'mn' ? 'Хяналт' : 'Overview' },
+        { id: 'attendance', label: locale === 'mn' ? 'Ажилчдын ирц' : 'Employee Attendance' },
+        { id: 'employees', label: t.employees },
+        { id: 'requests', label: t.requestsInbox },
+        { id: 'reports', label: t.reportsPayroll },
+        { id: 'locations', label: t.locationsAndShifts },
+        { id: 'settings', label: t.orgSettings },
+      ];
 
   const renderAttendanceTable = () => (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
@@ -595,15 +777,20 @@ export function AdminDashboard({
 
       {tab === 'employees' && (
         <div className="space-y-6">
+          {!isFinance && (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
                 {t.addEmployee}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {locale === 'mn'
-                  ? 'Ажилтанд нэвтрэх утасны дугаар болон анхны нууц үг олгоно. Нууц үг өгөгдлийн санд хадгалагдахгүй.'
-                  : 'Create an employee login with a phone number and initial password. Passwords are not stored in Firestore.'}
+                {isAdmin
+                  ? locale === 'mn'
+                    ? 'Админ нь админ, менежер, санхүү, ажилтан гэсэн бүх төрлийн бүртгэл үүсгэж, засах боломжтой.'
+                    : 'Admins can create and edit admin, manager, finance, and employee accounts. Passwords are not stored in Firestore.'
+                  : locale === 'mn'
+                  ? 'Менежер зөвхөн ажилтны шинэ бүртгэл үүсгэх боломжтой.'
+                  : 'Managers can only create new employee accounts. Passwords are not stored in Firestore.'}
               </p>
             </div>
 
@@ -618,8 +805,8 @@ export function AdminDashboard({
                 <div className="space-y-0.5 text-emerald-900 dark:text-emerald-200">
                   <div className="font-semibold">
                     {locale === 'mn'
-                      ? `${issuedCreds.name} — нэвтрэх мэдээлэл үүслээ`
-                      : `Login created for ${issuedCreds.name}`}
+                      ? `${issuedCreds.name} (${roleLabel(issuedCreds.role)}) — нэвтрэх мэдээлэл үүслээ`
+                      : `Login created for ${issuedCreds.name} (${roleLabel(issuedCreds.role)})`}
                   </div>
                   <div className="font-mono-num">
                     {locale === 'mn' ? 'Утас' : 'Phone'}: <strong>{issuedCreds.phone}</strong> ·{' '}
@@ -630,7 +817,7 @@ export function AdminDashboard({
                   <button
                     type="button"
                     onClick={() => {
-                      const txt = `BGC Time\nPhone: ${issuedCreds.phone}\nPassword: ${issuedCreds.password}`;
+                      const txt = `BGC Time\nRole: ${roleLabel(issuedCreds.role)}\nPhone: ${issuedCreds.phone}\nPassword: ${issuedCreds.password}`;
                       void navigator.clipboard?.writeText(txt).then(() => {
                         setCopiedCreds(true);
                         window.setTimeout(() => setCopiedCreds(false), 2000);
@@ -659,7 +846,7 @@ export function AdminDashboard({
                 e.preventDefault();
                 setEmpError(null);
                 if (!newEmpName.trim()) {
-                  setEmpError(locale === 'mn' ? 'Овог нэр оруулна уу.' : 'Enter the employee full name.');
+                  setEmpError(locale === 'mn' ? 'Овог нэр оруулна уу.' : 'Enter the full name.');
                   return;
                 }
                 if (!isValidPhoneInput(newEmpPhone)) {
@@ -682,36 +869,50 @@ export function AdminDashboard({
                 const issuedName = newEmpName.trim();
                 const issuedPass = newEmpPassword;
                 const formattedPhone = formatPhoneDisplay(newEmpPhone);
+                const effectiveRole: 'employee' | 'manager' | 'finance' | 'admin' = isAdmin
+                  ? newEmpRole
+                  : 'employee';
                 try {
                   const res = await onAddEmployee({
                     code: `BGC-${String(employees.length + 1).padStart(3, '0')}`,
                     fullName: issuedName,
                     email: '',
                     phone: formattedPhone,
-                    position: locale === 'mn' ? 'Мэргэжилтэн' : 'Specialist',
+                    position:
+                      effectiveRole === 'admin'
+                        ? locale === 'mn' ? 'Системийн админ' : 'Admin'
+                        : effectiveRole === 'manager'
+                        ? locale === 'mn' ? 'Менежер' : 'Manager'
+                        : effectiveRole === 'finance'
+                        ? locale === 'mn' ? 'Санхүүгийн ажилтан' : 'Accountant'
+                        : locale === 'mn' ? 'Мэргэжилтэн' : 'Specialist',
                     department: newEmpDept,
-                    role: 'employee',
+                    role: effectiveRole,
                     baseSalary: Number(newEmpSalary) || 2500000,
                     allowances: 200000,
                     remoteAllowed: newEmpRemote,
                     leaveBalance: 15,
                     active: true,
                     shiftId: shifts[0]?.id ?? 'shift-day',
+                    workLocationIds: newEmpLocationIds,
                     initialPassword: issuedPass,
                   });
                   if (!res.ok) {
-                    setEmpError(res.message || 'Failed to create employee account.');
+                    setEmpError(res.message || 'Failed to create account.');
                     return;
                   }
                   setIssuedCreds({
                     name: issuedName,
                     phone: res.phone || formattedPhone,
                     password: issuedPass,
+                    role: effectiveRole,
                   });
                   setCopiedCreds(false);
                   setNewEmpName('');
                   setNewEmpPhone('');
                   setNewEmpRemote(false);
+                  setNewEmpLocationIds([]);
+                  setNewEmpRole('employee');
                   setNewEmpPassword(generateTempPassword(10));
                 } finally {
                   setEmpBusy(false);
@@ -719,7 +920,7 @@ export function AdminDashboard({
               }}
               className="space-y-3"
             >
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className={`grid grid-cols-1 sm:grid-cols-2 ${isAdmin ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-3`}>
                 <input
                   value={newEmpName}
                   onChange={(e) => setNewEmpName(e.target.value)}
@@ -765,14 +966,32 @@ export function AdminDashboard({
                     </button>
                   </div>
                 </div>
+                {isAdmin && (
+                  <select
+                    value={newEmpRole}
+                    onChange={(e) =>
+                      setNewEmpRole(
+                        e.target.value as 'employee' | 'manager' | 'finance' | 'admin',
+                      )
+                    }
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="employee">{roleLabel('employee')}</option>
+                    <option value="manager">{roleLabel('manager')}</option>
+                    <option value="finance">{roleLabel('finance')}</option>
+                    <option value="admin">{roleLabel('admin')}</option>
+                  </select>
+                )}
                 <select
                   value={newEmpDept}
                   onChange={(e) => setNewEmpDept(e.target.value)}
                   className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 >
-                  <option value="Инженерчлэл">Инженерчлэл</option>
-                  <option value="Санхүү">Санхүү</option>
-                  <option value="Үйл ажиллагаа">Үйл ажиллагаа</option>
+                  {DEPARTMENTS.map((dept) => (
+                    <option key={dept} value={dept}>
+                      {dept}
+                    </option>
+                  ))}
                 </select>
                 <input
                   value={newEmpSalary}
@@ -782,6 +1001,41 @@ export function AdminDashboard({
                   className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
                 />
               </div>
+
+              {locations.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {locale === 'mn' ? 'Ажиллах байршлууд' : 'Work locations'}
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {newEmpLocationIds.length === 0
+                        ? locale === 'mn'
+                          ? 'Сонгоогүй бол бүх байршил зөвшөөрөгдөнө'
+                          : 'None selected = all locations allowed'
+                        : `${newEmpLocationIds.length} ${locale === 'mn' ? 'сонгогдсон' : 'selected'}`}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    {locations.map((loc) => (
+                      <label
+                        key={loc.id}
+                        className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={newEmpLocationIds.includes(loc.id)}
+                          onChange={() =>
+                            setNewEmpLocationIds((prev) => toggleLocationId(prev, loc.id))
+                          }
+                          className="w-4 h-4 accent-blue-600"
+                        />
+                        <span>{loc.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
@@ -809,6 +1063,7 @@ export function AdminDashboard({
               </div>
             </form>
           </div>
+          )}
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-x-auto">
             <table className="w-full text-sm text-left">
@@ -816,44 +1071,411 @@ export function AdminDashboard({
                 <tr>
                   <th className="px-5 py-3 font-medium">ID</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Нэр' : 'Name'}</th>
+                  <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Эрх' : 'Role'}</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Утас' : 'Phone'}</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Хэлтэс' : 'Department'}</th>
+                  <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Байршил' : 'Locations'}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.baseSalary}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.remote}</th>
+                  {isAdmin && (
+                    <th className="px-5 py-3 font-medium text-right">
+                      {locale === 'mn' ? 'Засах' : 'Edit'}
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {employees.map((e) => (
-                  <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <tr
+                    key={e.id}
+                    className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                      !e.active ? 'opacity-60' : ''
+                    }`}
+                  >
                     <td className="px-5 py-3 font-mono-num text-xs text-slate-500">{e.code}</td>
                     <td className="px-5 py-3">
-                      <div className="font-medium text-slate-900 dark:text-white">{e.fullName}</div>
+                      <div className="font-medium text-slate-900 dark:text-white">
+                        {e.fullName}
+                        {!e.active && (
+                          <span className="ml-2 text-[11px] text-rose-600 dark:text-rose-400">
+                            ({locale === 'mn' ? 'Идэвхгүй' : 'Inactive'})
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500">{e.position}</div>
+                    </td>
+                    <td className="px-5 py-3 text-xs font-semibold">
+                      <span
+                        className={
+                          e.role === 'admin'
+                            ? 'text-blue-700 dark:text-blue-400'
+                            : e.role === 'manager'
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : e.role === 'finance'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }
+                      >
+                        {roleLabel(e.role)}
+                      </span>
                     </td>
                     <td className="px-5 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-300">
                       {e.phone || '—'}
                     </td>
                     <td className="px-5 py-3 text-slate-600 dark:text-slate-300">{e.department}</td>
+                    <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300 max-w-[200px] truncate" title={formatEmployeeLocations(e.workLocationIds)}>
+                      {formatEmployeeLocations(e.workLocationIds)}
+                    </td>
                     <td className="px-5 py-3 font-mono-num text-right">{formatMnt(e.baseSalary)}</td>
                     <td className="px-5 py-3 text-right">
-                      <button
-                        onClick={() => onToggleRemote(e.id)}
-                        className={`text-xs font-medium underline ${
-                          e.remoteAllowed
-                            ? 'text-blue-600 dark:text-blue-400'
-                            : 'text-slate-500'
-                        }`}
-                      >
-                        {e.remoteAllowed
-                          ? locale === 'mn' ? 'Зөвшөөрсөн' : 'Allowed'
-                          : locale === 'mn' ? 'Үгүй' : 'No'}
-                      </button>
+                      {isAdmin ? (
+                        <button
+                          onClick={() => onToggleRemote(e.id)}
+                          className={`text-xs font-medium underline ${
+                            e.remoteAllowed
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {e.remoteAllowed
+                            ? locale === 'mn' ? 'Зөвшөөрсөн' : 'Allowed'
+                            : locale === 'mn' ? 'Үгүй' : 'No'}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-500">
+                          {e.remoteAllowed
+                            ? locale === 'mn' ? 'Зөвшөөрсөн' : 'Allowed'
+                            : locale === 'mn' ? 'Үгүй' : 'No'}
+                        </span>
+                      )}
                     </td>
+                    {isAdmin && (
+                      <td className="px-5 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditError(null);
+                            setEditingEmp({
+                              id: e.id,
+                              fullName: e.fullName,
+                              position: e.position,
+                              department: e.department,
+                              role:
+                                e.role === 'admin'
+                                  ? 'admin'
+                                  : e.role === 'manager'
+                                  ? 'manager'
+                                  : e.role === 'finance'
+                                  ? 'finance'
+                                  : 'employee',
+                              baseSalary: e.baseSalary,
+                              allowances: e.allowances,
+                              leaveBalance: e.leaveBalance,
+                              remoteAllowed: e.remoteAllowed,
+                              active: e.active,
+                              phone: e.phone,
+                              workLocationIds: e.workLocationIds ?? [],
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          {locale === 'mn' ? 'Засах' : 'Edit'}
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+
+          {isAdmin && editingEmp && (
+            <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+              <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                    {locale === 'mn' ? 'Бүртгэл засах' : 'Edit account'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setEditingEmp(null)}
+                    aria-label="Close"
+                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {editError && (
+                  <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 break-words">
+                    {editError}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={async (ev) => {
+                    ev.preventDefault();
+                    setEditError(null);
+                    if (!editingEmp.fullName.trim()) {
+                      setEditError(locale === 'mn' ? 'Овог нэр оруулна уу.' : 'Enter a full name.');
+                      return;
+                    }
+                    if (editingEmp.id === currentUserId && editingEmp.role !== 'admin') {
+                      setEditError(
+                        locale === 'mn'
+                          ? 'Өөрийн админ эрхийг бууруулах боломжгүй.'
+                          : 'You cannot remove your own admin role.',
+                      );
+                      return;
+                    }
+                    if (editingEmp.id === currentUserId && !editingEmp.active) {
+                      setEditError(
+                        locale === 'mn'
+                          ? 'Өөрийн бүртгэлийг идэвхгүй болгох боломжгүй.'
+                          : 'You cannot deactivate your own account.',
+                      );
+                      return;
+                    }
+                    setEditBusy(true);
+                    try {
+                      const res = await onUpdateEmployee(editingEmp.id, {
+                        ...editingEmp,
+                        fullName: editingEmp.fullName.trim(),
+                        position: editingEmp.position.trim() || 'Ажилтан',
+                        department: editingEmp.department.trim() || DEPARTMENTS[0],
+                      });
+                      if (!res.ok) {
+                        setEditError(res.message || 'Failed to save changes.');
+                        return;
+                      }
+                      setEditingEmp(null);
+                    } finally {
+                      setEditBusy(false);
+                    }
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Овог нэр' : 'Full name'}
+                      </label>
+                      <input
+                        value={editingEmp.fullName}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, fullName: ev.target.value })
+                        }
+                        required
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Эрх (Role)' : 'Role'}
+                      </label>
+                      <select
+                        value={editingEmp.role}
+                        disabled={editingEmp.id === currentUserId}
+                        onChange={(ev) =>
+                          setEditingEmp({
+                            ...editingEmp,
+                            role: ev.target.value as 'employee' | 'manager' | 'finance' | 'admin',
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm disabled:opacity-60"
+                      >
+                        <option value="employee">{roleLabel('employee')}</option>
+                        <option value="manager">{roleLabel('manager')}</option>
+                        <option value="finance">{roleLabel('finance')}</option>
+                        <option value="admin">{roleLabel('admin')}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Албан тушаал' : 'Position'}
+                      </label>
+                      <input
+                        value={editingEmp.position}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, position: ev.target.value })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Хэлтэс' : 'Department'}
+                      </label>
+                      <select
+                        value={editingEmp.department}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, department: ev.target.value })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      >
+                        {!DEPARTMENTS.includes(editingEmp.department as (typeof DEPARTMENTS)[number]) &&
+                          editingEmp.department && (
+                            <option value={editingEmp.department}>{editingEmp.department}</option>
+                          )}
+                        {DEPARTMENTS.map((dept) => (
+                          <option key={dept} value={dept}>
+                            {dept}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Утас (бүртгэлийн)' : 'Phone (display/contact)'}
+                      </label>
+                      <input
+                        value={editingEmp.phone}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, phone: ev.target.value })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {t.baseSalary}{' '}
+                        <span className="text-[11px] text-slate-400">
+                          ({locale === 'mn' ? 'Зөвхөн Санхүү' : 'Finance only'})
+                        </span>
+                      </label>
+                      <input
+                        type="number"
+                        value={editingEmp.baseSalary}
+                        disabled
+                        readOnly
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/50 px-3 py-2 text-sm font-mono-num text-slate-500 cursor-not-allowed"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {t.allowances}{' '}
+                        <span className="text-[11px] text-slate-400">
+                          ({locale === 'mn' ? 'Зөвхөн Санхүү' : 'Finance only'})
+                        </span>
+                      </label>
+                      <input
+                        type="number"
+                        value={editingEmp.allowances}
+                        disabled
+                        readOnly
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/50 px-3 py-2 text-sm font-mono-num text-slate-500 cursor-not-allowed"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Ээлжийн амралтын үлдэгдэл' : 'Leave balance (days)'}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={120}
+                        value={editingEmp.leaveBalance}
+                        onChange={(ev) =>
+                          setEditingEmp({
+                            ...editingEmp,
+                            leaveBalance: Math.max(0, Math.min(120, Number(ev.target.value) || 0)),
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                  </div>
+
+                  {locations.length > 0 && (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {locale === 'mn' ? 'Ажиллах байршлууд' : 'Work locations'}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {editingEmp.workLocationIds.length === 0
+                            ? locale === 'mn'
+                              ? 'Сонгоогүй бол бүх байршил'
+                              : 'None = all locations'
+                            : `${editingEmp.workLocationIds.length} ${locale === 'mn' ? 'сонгогдсон' : 'selected'}`}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {locations.map((loc) => (
+                          <label
+                            key={loc.id}
+                            className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={editingEmp.workLocationIds.includes(loc.id)}
+                              onChange={() =>
+                                setEditingEmp({
+                                  ...editingEmp,
+                                  workLocationIds: toggleLocationId(
+                                    editingEmp.workLocationIds,
+                                    loc.id,
+                                  ),
+                                })
+                              }
+                              className="w-4 h-4 accent-blue-600"
+                            />
+                            <span className="truncate">{loc.name}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-6 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={editingEmp.remoteAllowed}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, remoteAllowed: ev.target.checked })
+                        }
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                      {locale === 'mn' ? 'Зайнаас ажиллах' : 'Remote allowed'}
+                    </label>
+                    <label className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        disabled={editingEmp.id === currentUserId}
+                        checked={editingEmp.active}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, active: ev.target.checked })
+                        }
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                      {locale === 'mn' ? 'Идэвхтэй бүртгэл' : 'Active account'}
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingEmp(null)}
+                      className="px-4 h-10 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium"
+                    >
+                      {t.cancel}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={editBusy}
+                      className="px-5 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold"
+                    >
+                      {editBusy
+                        ? locale === 'mn' ? 'Хадгалж байна...' : 'Saving...'
+                        : locale === 'mn' ? 'Хадгалах' : 'Save changes'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -928,13 +1550,76 @@ export function AdminDashboard({
 
       {tab === 'reports' && (
         <div className="space-y-6">
+          {excelFeedback && (
+            <div
+              className={`px-4 py-3 rounded-xl text-xs border flex items-center justify-between gap-3 ${
+                excelFeedback.error
+                  ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                  : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-200'
+              }`}
+            >
+              <span>{excelFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setExcelFeedback(null)}
+                className="underline shrink-0 font-medium"
+              >
+                {locale === 'mn' ? 'Хаах' : 'Dismiss'}
+              </button>
+            </div>
+          )}
+
           {/* Hours per Department SVG Chart */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                {locale === 'mn' ? 'Хэлтсээр ажилласан цаг' : 'Hours by Department'}
-              </h3>
-              <div className="flex items-center gap-2 no-print">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {locale === 'mn' ? 'Хэлтсээр ажилласан цаг' : 'Hours by Department'}
+                </h3>
+                {canExportPayrollExcel && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {canEditPayroll
+                      ? locale === 'mn'
+                        ? 'Бүх ажилчдын цалин, ирцийг Excel (.xlsx) хэлбэрээр татаж, цалин засаад буцааж импортлох боломжтой.'
+                        : 'Export all employee payroll and attendance data to Excel (.xlsx), edit salaries, and import back.'
+                      : locale === 'mn'
+                      ? 'Excel (.xlsx) тайлан татах боломжтой. Цалингийн өөрчлөлт, Excel импортыг зөвхөн Санхүүгийн эрхтэй хэрэглэгч хийнэ.'
+                      : 'Export payroll reports to Excel (.xlsx). Only Finance accounts can import or modify salary values.'}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                {canExportPayrollExcel && (
+                  <button
+                    type="button"
+                    disabled={excelBusy}
+                    onClick={() => void handleExportExcel()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    {locale === 'mn' ? 'Excel татах (.xlsx)' : 'Export Excel (.xlsx)'}
+                  </button>
+                )}
+                {canEditPayroll && (
+                  <>
+                    <input
+                      ref={excelInputRef}
+                      type="file"
+                      accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                      onChange={(e) => void handleSelectExcelFile(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={excelBusy}
+                      onClick={() => excelInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-60 text-emerald-700 dark:text-emerald-300 text-xs font-semibold"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {locale === 'mn' ? 'Excel оруулах' : 'Import Excel'}
+                    </button>
+                  </>
+                )}
                 <button
                   onClick={handleExportCsv}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
@@ -977,10 +1662,15 @@ export function AdminDashboard({
               <thead className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
                 <tr>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Ажилтан' : 'Employee'}</th>
+                  <th className="px-5 py-3 font-medium text-right">{locale === 'mn' ? 'Үндсэн цалин' : 'Base Salary'}</th>
+                  <th className="px-5 py-3 font-medium text-right">{locale === 'mn' ? 'Нэмэгдэл' : 'Allowances'}</th>
                   <th className="px-5 py-3 font-medium text-right">{locale === 'mn' ? 'Нийт' : 'Gross'}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.ndsh}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.hhoat}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.netPay}</th>
+                  <th className="px-5 py-3 font-medium text-right no-print">
+                    {locale === 'mn' ? 'Үйлдэл' : 'Action'}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -990,17 +1680,368 @@ export function AdminDashboard({
                       <div className="font-medium text-slate-900 dark:text-white">{r.emp.fullName}</div>
                       <div className="text-xs text-slate-500">{r.emp.department}</div>
                     </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-700 dark:text-slate-300">
+                      {formatMnt(r.emp.baseSalary)}
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-600 dark:text-slate-400">
+                      {formatMnt(r.emp.allowances)}
+                    </td>
                     <td className="px-5 py-3 font-mono-num text-right">{formatMnt(r.grossPay)}</td>
                     <td className="px-5 py-3 font-mono-num text-right text-slate-500">-{formatMnt(r.socialInsurance)}</td>
                     <td className="px-5 py-3 font-mono-num text-right text-slate-500">-{formatMnt(r.incomeTax)}</td>
                     <td className="px-5 py-3 font-mono-num text-right font-bold text-blue-600 dark:text-blue-400">
                       {formatMnt(r.netPay)}
                     </td>
+                    <td className="px-5 py-3 text-right no-print">
+                      {canEditPayroll ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSalaryError(null);
+                            setEditingSalary({
+                              emp: r.emp,
+                              lateMins: r.lateMins,
+                              otHours: r.otHours,
+                              baseSalary: String(r.emp.baseSalary),
+                              allowances: String(r.emp.allowances),
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-xs font-semibold transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          {locale === 'mn' ? 'Засах' : 'Edit'}
+                        </button>
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500"
+                          title={
+                            locale === 'mn'
+                              ? 'Зөвхөн Санхүүгийн эрхтэй хэрэглэгч цалин засна'
+                              : 'Only Finance accounts can edit salary values'
+                          }
+                        >
+                          <Lock className="w-3 h-3" />
+                          {locale === 'mn' ? 'Зөвхөн Санхүү' : 'Finance only'}
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+
+          {canEditPayroll && editingSalary && (() => {
+            const parsedBase = Number(editingSalary.baseSalary.trim());
+            const parsedAllow = Number(editingSalary.allowances.trim() === '' ? '0' : editingSalary.allowances.trim());
+            const validBase = Number.isFinite(parsedBase) && parsedBase >= 0 && parsedBase <= 100000000;
+            const validAllow = Number.isFinite(parsedAllow) && parsedAllow >= 0 && parsedAllow <= 50000000;
+            const preview = computePayroll(
+              validBase ? Math.round(parsedBase) : editingSalary.emp.baseSalary,
+              settings.standardMonthlyHours + editingSalary.otHours,
+              editingSalary.otHours,
+              editingSalary.lateMins,
+              validAllow ? Math.round(parsedAllow) : editingSalary.emp.allowances,
+              settings,
+            );
+            return (
+              <div
+                className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+                onClick={() => !salaryBusy && setEditingSalary(null)}
+              >
+                <div
+                  className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                        {locale === 'mn' ? 'Цалин засах' : 'Edit Salary'}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {editingSalary.emp.fullName} · {editingSalary.emp.code} · {editingSalary.emp.department}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={salaryBusy}
+                      onClick={() => setEditingSalary(null)}
+                      aria-label="Close"
+                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {salaryError && (
+                    <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200">
+                      {salaryError}
+                    </div>
+                  )}
+
+                  <form
+                    className="space-y-3"
+                    onSubmit={async (ev) => {
+                      ev.preventDefault();
+                      setSalaryError(null);
+                      if (!validBase) {
+                        setSalaryError(
+                          locale === 'mn'
+                            ? 'Үндсэн цалин 0 – 100,000,000 хооронд байх ёстой.'
+                            : 'Base salary must be between 0 and 100,000,000 MNT.',
+                        );
+                        return;
+                      }
+                      if (!validAllow) {
+                        setSalaryError(
+                          locale === 'mn'
+                            ? 'Нэмэгдэл 0 – 50,000,000 хооронд байх ёстой.'
+                            : 'Allowances must be between 0 and 50,000,000 MNT.',
+                        );
+                        return;
+                      }
+                      const nextBase = Math.round(parsedBase);
+                      const nextAllow = Math.round(parsedAllow);
+                      const changed =
+                        nextBase !== editingSalary.emp.baseSalary ||
+                        nextAllow !== editingSalary.emp.allowances;
+                      if (!changed) {
+                        setEditingSalary(null);
+                        return;
+                      }
+                      setSalaryBusy(true);
+                      try {
+                        const res = await onImportSalaries([
+                          {
+                            empId: editingSalary.emp.id,
+                            code: editingSalary.emp.code,
+                            fullName: editingSalary.emp.fullName,
+                            oldBaseSalary: editingSalary.emp.baseSalary,
+                            newBaseSalary: nextBase,
+                            oldAllowances: editingSalary.emp.allowances,
+                            newAllowances: nextAllow,
+                            changed: true,
+                          },
+                        ]);
+                        if (!res.ok) {
+                          setSalaryError(
+                            res.message ||
+                              (locale === 'mn'
+                                ? 'Цалин шинэчлэхэд алдаа гарлаа.'
+                                : 'Failed to update salary.'),
+                          );
+                        } else {
+                          setExcelFeedback({
+                            text:
+                              locale === 'mn'
+                                ? `${editingSalary.emp.fullName}-ийн цалин шинэчлэгдлээ.`
+                                : `Updated salary for ${editingSalary.emp.fullName}.`,
+                            error: false,
+                          });
+                          setEditingSalary(null);
+                        }
+                      } finally {
+                        setSalaryBusy(false);
+                      }
+                    }}
+                  >
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Үндсэн цалин (₮)' : 'Base Salary (MNT)'}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000000}
+                        step={1000}
+                        required
+                        value={editingSalary.baseSalary}
+                        onChange={(ev) =>
+                          setEditingSalary({ ...editingSalary, baseSalary: ev.target.value })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Нэмэгдэл (₮)' : 'Allowances (MNT)'}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={50000000}
+                        step={1000}
+                        value={editingSalary.allowances}
+                        onChange={(ev) =>
+                          setEditingSalary({ ...editingSalary, allowances: ev.target.value })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs">
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>{locale === 'mn' ? 'Нийт бодогдсон' : 'Gross Pay'}</span>
+                        <span className="font-mono-num">{formatMnt(preview.grossPay)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-500">
+                        <span>{t.ndsh}</span>
+                        <span className="font-mono-num">-{formatMnt(preview.socialInsurance)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-500">
+                        <span>{t.hhoat}</span>
+                        <span className="font-mono-num">-{formatMnt(preview.incomeTax)}</span>
+                      </div>
+                      <div className="flex justify-between font-semibold text-blue-600 dark:text-blue-400 pt-1.5 border-t border-slate-200 dark:border-slate-800">
+                        <span>{t.netPay}</span>
+                        <span className="font-mono-num">{formatMnt(preview.netPay)}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        disabled={salaryBusy}
+                        onClick={() => setEditingSalary(null)}
+                        className="px-4 h-10 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                      >
+                        {t.cancel}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={salaryBusy}
+                        className="px-5 h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold"
+                      >
+                        {salaryBusy
+                          ? locale === 'mn' ? 'Хадгалж байна...' : 'Saving...'
+                          : locale === 'mn' ? 'Хадгалах' : 'Save Salary'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            );
+          })()}
+
+          {canEditPayroll && importPreview && (
+            <div
+              className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+              onClick={() => !excelBusy && setImportPreview(null)}
+            >
+              <div
+                className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 max-h-[85vh] flex flex-col"
+                onClick={(ev) => ev.stopPropagation()}
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                      {locale === 'mn' ? 'Excel цалингийн импорт баталгаажуулах' : 'Confirm Salary Excel Import'}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {locale === 'mn'
+                        ? `Нийт ${importPreview.matched.length} ажилтан таарлаа · ${importPreview.matched.filter((r) => r.changed).length} өөрчлөлт · ${importPreview.skipped.length} алгасагдсан`
+                        : `${importPreview.matched.length} matched · ${importPreview.matched.filter((r) => r.changed).length} changed · ${importPreview.skipped.length} skipped`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={excelBusy}
+                    onClick={() => setImportPreview(null)}
+                    aria-label="Close"
+                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="overflow-y-auto space-y-4 flex-1">
+                  {importPreview.matched.filter((r) => r.changed).length === 0 ? (
+                    <div className="px-4 py-6 rounded-xl bg-slate-50 dark:bg-slate-950/50 text-center text-xs text-slate-500">
+                      {locale === 'mn'
+                        ? 'Одоогийн мэдээллээс өөрчлөгдсөн цалин, нэмэгдэл олдсонгүй.'
+                        : 'No changes to Base Salary or Allowances were found in this file.'}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 font-medium">{locale === 'mn' ? 'Ажилтан' : 'Employee'}</th>
+                            <th className="px-3 py-2 font-medium text-right">{locale === 'mn' ? 'Үндсэн цалин' : 'Base Salary'}</th>
+                            <th className="px-3 py-2 font-medium text-right">{locale === 'mn' ? 'Нэмэгдэл' : 'Allowances'}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {importPreview.matched
+                            .filter((r) => r.changed)
+                            .map((r) => (
+                              <tr key={r.empId}>
+                                <td className="px-3 py-2">
+                                  <div className="font-medium text-slate-900 dark:text-white">{r.fullName}</div>
+                                  <div className="text-[11px] text-slate-500 font-mono-num">{r.code}</div>
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono-num">
+                                  <span className="text-slate-400 line-through mr-1.5">
+                                    {formatMnt(r.oldBaseSalary)}
+                                  </span>
+                                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                    {formatMnt(r.newBaseSalary)}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono-num">
+                                  <span className="text-slate-400 line-through mr-1.5">
+                                    {formatMnt(r.oldAllowances)}
+                                  </span>
+                                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                    {formatMnt(r.newAllowances)}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {importPreview.skipped.length > 0 && (
+                    <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 space-y-1 text-xs text-amber-800 dark:text-amber-200">
+                      <div className="font-semibold">
+                        {locale === 'mn' ? 'Алгасагдсан мөрүүд' : 'Skipped rows'} ({importPreview.skipped.length})
+                      </div>
+                      <ul className="space-y-0.5 text-[11px]">
+                        {importPreview.skipped.slice(0, 10).map((s, idx) => (
+                          <li key={idx}>
+                            #{s.rowNumber} {s.label}: {s.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    disabled={excelBusy}
+                    onClick={() => setImportPreview(null)}
+                    className="px-4 h-10 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={excelBusy || importPreview.matched.filter((r) => r.changed).length === 0}
+                    onClick={() => void handleConfirmImport()}
+                    className="px-5 h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold"
+                  >
+                    {excelBusy
+                      ? locale === 'mn' ? 'Хадгалж байна...' : 'Applying...'
+                      : locale === 'mn' ? 'Шинэчлэх' : 'Apply Changes'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1211,9 +2252,16 @@ export function AdminDashboard({
       {tab === 'settings' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              {t.orgSettings}
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {t.orgSettings}
+              </h3>
+              {!isAdmin && (
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {locale === 'mn' ? 'Зөвхөн админ засна' : 'Admin only'}
+                </span>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs text-slate-500 mb-1">
@@ -1221,11 +2269,12 @@ export function AdminDashboard({
                 </label>
                 <input
                   type="number"
+                  disabled={!isAdmin}
                   value={settings.graceMinutes}
                   onChange={(e) =>
                     onUpdateSettings({ ...settings, graceMinutes: Number(e.target.value) || 0 })
                   }
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1235,6 +2284,7 @@ export function AdminDashboard({
                 <input
                   type="number"
                   step="0.1"
+                  disabled={!isAdmin}
                   value={settings.overtimeMultiplier}
                   onChange={(e) =>
                     onUpdateSettings({
@@ -1242,7 +2292,7 @@ export function AdminDashboard({
                       overtimeMultiplier: Number(e.target.value) || 1.5,
                     })
                   }
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num disabled:opacity-60"
                 />
               </div>
             </div>
@@ -1250,22 +2300,24 @@ export function AdminDashboard({
               <span>{locale === 'mn' ? 'Ирц бүртгэхэд селфи шаардах' : 'Require selfie at clock-in'}</span>
               <input
                 type="checkbox"
+                disabled={!isAdmin}
                 checked={settings.selfieRequired}
                 onChange={(e) =>
                   onUpdateSettings({ ...settings, selfieRequired: e.target.checked })
                 }
-                className="w-4 h-4 accent-blue-600"
+                className="w-4 h-4 accent-blue-600 disabled:opacity-60"
               />
             </label>
             <label className="flex items-center justify-between text-sm py-2">
               <span>{locale === 'mn' ? 'Байршлын хатуу хяналт' : 'Strict geofence enforcement'}</span>
               <input
                 type="checkbox"
+                disabled={!isAdmin}
                 checked={settings.geofenceStrict}
                 onChange={(e) =>
                   onUpdateSettings({ ...settings, geofenceStrict: e.target.checked })
                 }
-                className="w-4 h-4 accent-blue-600"
+                className="w-4 h-4 accent-blue-600 disabled:opacity-60"
               />
             </label>
             <div className="text-xs text-slate-500">

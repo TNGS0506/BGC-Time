@@ -112,8 +112,10 @@ export function LoginGate({
     }
     setBusy(true);
     try {
+      sessionStorage.setItem('bgc_time_fresh_login', '1');
       await signInWithEmailAndPassword(auth, phoneToAuthEmail(phone), password);
     } catch (err) {
+      sessionStorage.removeItem('bgc_time_fresh_login');
       const code =
         err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
       if (code === 'auth/operation-not-allowed') setProviderDisabled(true);
@@ -170,7 +172,7 @@ export function LoginGate({
         return;
       }
 
-      // Atomically claim bootstrap lock and mark this UID as admin
+      // Atomically claim bootstrap lock, mark this UID as admin, and open initial session
       const batch = writeBatch(db);
       batch.set(doc(db, 'settings', 'bootstrap'), {
         claimedBy: uid,
@@ -179,6 +181,11 @@ export function LoginGate({
       batch.set(doc(db, 'admins', uid), {
         uid,
         grantedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'sessions', uid), {
+        userId: uid,
+        createdAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
       });
       await batch.commit();
 
@@ -206,6 +213,7 @@ export function LoginGate({
         updatedAt: serverTimestamp(),
       });
 
+      sessionStorage.setItem('bgc_time_fresh_login', '1');
       onBootstrapComplete(true);
     } catch (err) {
       const code =

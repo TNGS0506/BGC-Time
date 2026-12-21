@@ -28,7 +28,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "code": { "type": "string", "minLength": 1, "maxLength": 32 },
-        "role": { "type": "string", "enum": ["employee", "admin"] },
+        "role": { "type": "string", "enum": ["employee", "manager", "finance", "admin"] },
         "department": { "type": "string", "maxLength": 80 },
         "position": { "type": "string", "maxLength": 80 },
         "baseSalary": { "type": "number" },
@@ -36,6 +36,7 @@
         "remoteAllowed": { "type": "boolean" },
         "leaveBalance": { "type": "number" },
         "active": { "type": "boolean" },
+        "workLocationIds": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 128 }, "maxItems": 30 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -165,6 +166,17 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["actorId", "actorName", "entity", "action", "detail", "createdAt"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "Backend-tracked user activity session enforcing a 3-minute inactivity timeout in Firestore rules.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt", "lastActiveAt"]
     }
   },
   "firestore": {
@@ -207,6 +219,10 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Stores immutable audit trail records for admin actions."
+    },
+    "/sessions/{userId}": {
+      "schema": { "$ref": "#/entities/Session" },
+      "description": "Stores active user session heartbeats verified server-side for 3-minute inactivity expiry."
     }
   }
 }
