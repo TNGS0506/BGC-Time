@@ -1,11 +1,21 @@
 import { useState } from 'react';
 import {
   Check,
+  Copy,
   Download,
+  Eye,
+  EyeOff,
+  KeyRound,
   Plus,
   Printer,
+  Trash2,
   X,
 } from 'lucide-react';
+import {
+  formatPhoneDisplay,
+  generateTempPassword,
+  isValidPhoneInput,
+} from '../lib/firebase';
 import {
   Announcement,
   AttendanceRecord,
@@ -24,6 +34,7 @@ import {
   formatMnt,
   formatUbTime,
 } from '../data/timelyData';
+import { GeofenceMap } from './GeofenceMap';
 
 type AdminSubTab =
   | 'dashboard'
@@ -44,13 +55,18 @@ interface AdminDashboardProps {
   announcements: Announcement[];
   auditLogs: AuditEntry[];
   settings: OrgSettings;
-  onAddEmployee: (emp: Omit<Employee, 'id'>) => void;
+  onAddEmployee: (
+    emp: Omit<Employee, 'id'> & { initialPassword: string },
+  ) => Promise<{ ok: boolean; message?: string; phone?: string }>;
   onToggleRemote: (empId: string) => void;
   onDecideRequest: (id: string, status: 'approved' | 'rejected', comment: string) => void;
   onBulkApprove: () => void;
   onPostAnnouncement: (title: string, body: string) => void;
   onUpdateSettings: (next: OrgSettings) => void;
   onManualAddRecord: (userId: string, workDate: string, note: string) => void;
+  onAddLocation: (loc: { name: string; address: string; lat: number; lng: number; radiusMeters: number }) => Promise<void> | void;
+  onDeleteLocation: (id: string) => Promise<void> | void;
+  onSeedDefaultLocations?: () => Promise<void> | void;
 }
 
 export function AdminDashboard({
@@ -70,23 +86,47 @@ export function AdminDashboard({
   onPostAnnouncement,
   onUpdateSettings,
   onManualAddRecord,
+  onAddLocation,
+  onDeleteLocation,
+  onSeedDefaultLocations,
 }: AdminDashboardProps) {
   const t = COPY[locale];
   const [tab, setTab] = useState<AdminSubTab>('dashboard');
   const [newEmpName, setNewEmpName] = useState('');
+  const [newEmpPhone, setNewEmpPhone] = useState('');
+  const [newEmpPassword, setNewEmpPassword] = useState(() => generateTempPassword(10));
+  const [showNewEmpPass, setShowNewEmpPass] = useState(true);
   const [newEmpDept, setNewEmpDept] = useState('Инженерчлэл');
   const [newEmpSalary, setNewEmpSalary] = useState('3000000');
+  const [newEmpRemote, setNewEmpRemote] = useState(false);
+  const [empBusy, setEmpBusy] = useState(false);
+  const [empError, setEmpError] = useState<string | null>(null);
+  const [issuedCreds, setIssuedCreds] = useState<{
+    name: string;
+    phone: string;
+    password: string;
+  } | null>(null);
+  const [copiedCreds, setCopiedCreds] = useState(false);
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
   const [manualUser, setManualUser] = useState(employees[1]?.id ?? employees[0]?.id ?? '');
-  const [manualDate, setManualDate] = useState('2026-12-20');
+  const [manualDate, setManualDate] = useState(() => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10));
   const [manualNote, setManualNote] = useState('');
   const [reqFilter, setReqFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
   const [attEmployeeFilter, setAttEmployeeFilter] = useState<string>('all');
   const [attStatusFilter, setAttStatusFilter] = useState<'all' | 'onTime' | 'late' | 'remote' | 'working'>('all');
   const [attDateFilter, setAttDateFilter] = useState<string>('');
+  const [locName, setLocName] = useState('');
+  const [locAddress, setLocAddress] = useState('');
+  const [locLat, setLocLat] = useState(47.9185);
+  const [locLng, setLocLng] = useState(106.9176);
+  const [locRadius, setLocRadius] = useState(100);
+  const [locBusy, setLocBusy] = useState(false);
+  const [locError, setLocError] = useState<string | null>(null);
+  const selectedManualUser = manualUser || employees[0]?.id || '';
 
-  const today = records.filter((r) => r.workDate === '2026-12-21');
+  const todayStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const today = records.filter((r) => r.workDate === todayStr || r.workDate === '2026-12-21');
   const workingNow = today.filter((r) => r.clockOutUtc === null).length;
   const lateToday = today.filter((r) => r.lateMinutes > 0).length;
   const onLeaveToday = requests.filter((r) => r.status === 'approved' && r.type.startsWith('leave_')).length;
@@ -129,12 +169,7 @@ export function AdminDashboard({
     ]);
   };
 
-  // Map projection for Ulaanbaatar bounds around Central Tower & Khan-Uul
-  const project = (lat: number, lng: number) => {
-    const x = ((lng - 106.902) / (106.935 - 106.902)) * 500;
-    const y = ((47.926 - lat) / (47.926 - 47.895)) * 260;
-    return { x: Math.max(20, Math.min(480, x)), y: Math.max(20, Math.min(240, y)) };
-  };
+  // Check-in markers for live map
 
   // Department hours for chart
   const deptHours = Array.from(new Set(employees.map((e) => e.department))).map((dept) => {
@@ -375,52 +410,34 @@ export function AdminDashboard({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Ulaanbaatar Geofence Map */}
-            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-              <div className="flex items-center justify-between mb-3">
+            {/* Interactive Ulaanbaatar Geofence Map */}
+            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
                   {t.liveMap}
                 </h3>
-                <span className="text-xs text-slate-500 font-mono-num">Ulaanbaatar · 47.91°N, 106.91°E</span>
+                <button
+                  onClick={() => setTab('locations')}
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  {locale === 'mn' ? '+ Ажлын байршил нэмэх (100м)' : '+ Add job location (100m)'}
+                </button>
               </div>
-              <svg
-                viewBox="0 0 500 260"
-                className="w-full h-64 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
-              >
-                {/* Subtle street grid */}
-                {[50, 100, 150, 200].map((y) => (
-                  <line key={`h-${y}`} x1="0" y1={y} x2="500" y2={y} stroke="currentColor" className="text-slate-200 dark:text-slate-800" strokeWidth="1" />
-                ))}
-                {[100, 200, 300, 400].map((x) => (
-                  <line key={`v-${x}`} x1={x} y1="0" x2={x} y2="260" stroke="currentColor" className="text-slate-200 dark:text-slate-800" strokeWidth="1" />
-                ))}
-                {/* Geofence circles */}
-                {locations.map((loc) => {
-                  const pt = project(loc.lat, loc.lng);
-                  return (
-                    <g key={loc.id}>
-                      <circle cx={pt.x} cy={pt.y} r="32" fill="#2563EB" fillOpacity="0.12" stroke="#2563EB" strokeDasharray="4 3" />
-                      <circle cx={pt.x} cy={pt.y} r="5" fill="#2563EB" />
-                      <text x={pt.x + 9} y={pt.y - 6} fontSize="10" fill="currentColor" className="text-slate-700 dark:text-slate-300 font-medium">
-                        {loc.name}
-                      </text>
-                    </g>
-                  );
-                })}
-                {/* Clock-in markers */}
-                {today.map((r) => {
-                  const pt = project(r.inLat, r.inLng);
+              <GeofenceMap
+                locations={locations}
+                attendancePins={today.map((r) => {
                   const emp = employees.find((e) => e.id === r.userId);
-                  return (
-                    <g key={r.id}>
-                      <circle cx={pt.x} cy={pt.y} r="6" fill={r.insideGeofence ? '#16A34A' : '#D97706'} stroke="#fff" strokeWidth="2" />
-                      <text x={pt.x + 9} y={pt.y + 12} fontSize="9.5" fill="currentColor" className="text-slate-600 dark:text-slate-400">
-                        {emp?.fullName.split(' ')[0]} · {formatUbTime(r.clockInUtc)}
-                      </text>
-                    </g>
-                  );
+                  return {
+                    lat: r.inLat,
+                    lng: r.inLng,
+                    label: `${emp?.fullName ?? 'Employee'} · ${formatUbTime(r.clockInUtc)}`,
+                    inside: r.insideGeofence,
+                  };
                 })}
-              </svg>
+                center={[locations[0]?.lat ?? 47.9185, locations[0]?.lng ?? 106.9176]}
+                zoom={14}
+                heightClass="h-64"
+              />
             </div>
 
             {/* Today's Live Roster Status */}
@@ -482,7 +499,7 @@ export function AdminDashboard({
               </h3>
               <div className="flex flex-wrap items-center gap-2">
                 <select
-                  value={manualUser}
+                  value={selectedManualUser}
                   onChange={(e) => setManualUser(e.target.value)}
                   className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                 >
@@ -505,8 +522,8 @@ export function AdminDashboard({
                 />
                 <button
                   onClick={() => {
-                    if (!manualNote.trim()) return;
-                    onManualAddRecord(manualUser, manualDate, manualNote.trim());
+                    if (!manualNote.trim() || !selectedManualUser) return;
+                    onManualAddRecord(selectedManualUser, manualDate, manualNote.trim());
                     setManualNote('');
                   }}
                   className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-blue-600 text-white text-xs font-medium whitespace-nowrap"
@@ -540,7 +557,7 @@ export function AdminDashboard({
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <select
-                value={manualUser}
+                value={selectedManualUser}
                 onChange={(e) => setManualUser(e.target.value)}
                 className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
               >
@@ -563,8 +580,8 @@ export function AdminDashboard({
               />
               <button
                 onClick={() => {
-                  if (!manualNote.trim()) return;
-                  onManualAddRecord(manualUser, manualDate, manualNote.trim());
+                  if (!manualNote.trim() || !selectedManualUser) return;
+                  onManualAddRecord(selectedManualUser, manualDate, manualNote.trim());
                   setManualNote('');
                 }}
                 className="rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold"
@@ -578,59 +595,219 @@ export function AdminDashboard({
 
       {tab === 'employees' && (
         <div className="space-y-6">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-4">
-              {t.addEmployee}
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <input
-                value={newEmpName}
-                onChange={(e) => setNewEmpName(e.target.value)}
-                placeholder={locale === 'mn' ? 'Овог нэр' : 'Full name'}
-                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-              />
-              <select
-                value={newEmpDept}
-                onChange={(e) => setNewEmpDept(e.target.value)}
-                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-              >
-                <option value="Инженерчлэл">Инженерчлэл</option>
-                <option value="Санхүү">Санхүү</option>
-                <option value="Үйл ажиллагаа">Үйл ажиллагаа</option>
-              </select>
-              <input
-                value={newEmpSalary}
-                onChange={(e) => setNewEmpSalary(e.target.value)}
-                type="number"
-                placeholder={t.baseSalary}
-                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
-              />
-              <button
-                onClick={() => {
-                  if (!newEmpName.trim()) return;
-                  onAddEmployee({
-                    code: `BGC-00${employees.length + 1}`,
-                    fullName: newEmpName.trim(),
-                    email: `${newEmpName.trim().toLowerCase().replace(/\s+/g, '.')}@bgcdefence.mn`,
-                    phone: '+97699119999',
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {t.addEmployee}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {locale === 'mn'
+                  ? 'Ажилтанд нэвтрэх утасны дугаар болон анхны нууц үг олгоно. Нууц үг өгөгдлийн санд хадгалагдахгүй.'
+                  : 'Create an employee login with a phone number and initial password. Passwords are not stored in Firestore.'}
+              </p>
+            </div>
+
+            {empError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 break-words">
+                {empError}
+              </div>
+            )}
+
+            {issuedCreds && (
+              <div className="px-4 py-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="space-y-0.5 text-emerald-900 dark:text-emerald-200">
+                  <div className="font-semibold">
+                    {locale === 'mn'
+                      ? `${issuedCreds.name} — нэвтрэх мэдээлэл үүслээ`
+                      : `Login created for ${issuedCreds.name}`}
+                  </div>
+                  <div className="font-mono-num">
+                    {locale === 'mn' ? 'Утас' : 'Phone'}: <strong>{issuedCreds.phone}</strong> ·{' '}
+                    {locale === 'mn' ? 'Нууц үг' : 'Password'}: <strong>{issuedCreds.password}</strong>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const txt = `BGC Time\nPhone: ${issuedCreds.phone}\nPassword: ${issuedCreds.password}`;
+                      void navigator.clipboard?.writeText(txt).then(() => {
+                        setCopiedCreds(true);
+                        window.setTimeout(() => setCopiedCreds(false), 2000);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                  >
+                    {copiedCreds ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedCreds
+                      ? locale === 'mn' ? 'Хууллаа' : 'Copied'
+                      : locale === 'mn' ? 'Хуулах' : 'Copy'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIssuedCreds(null)}
+                    className="px-2 py-1.5 text-emerald-800 dark:text-emerald-200 hover:underline"
+                  >
+                    {locale === 'mn' ? 'Хаах' : 'Dismiss'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setEmpError(null);
+                if (!newEmpName.trim()) {
+                  setEmpError(locale === 'mn' ? 'Овог нэр оруулна уу.' : 'Enter the employee full name.');
+                  return;
+                }
+                if (!isValidPhoneInput(newEmpPhone)) {
+                  setEmpError(
+                    locale === 'mn'
+                      ? 'Зөв утасны дугаар оруулна уу (жнь: 99112233).'
+                      : 'Enter a valid phone number (8-15 digits).',
+                  );
+                  return;
+                }
+                if (newEmpPassword.length < 6) {
+                  setEmpError(
+                    locale === 'mn'
+                      ? 'Нууц үг дор хаяж 6 тэмдэгт байх ёстой.'
+                      : 'Password must be at least 6 characters.',
+                  );
+                  return;
+                }
+                setEmpBusy(true);
+                const issuedName = newEmpName.trim();
+                const issuedPass = newEmpPassword;
+                const formattedPhone = formatPhoneDisplay(newEmpPhone);
+                try {
+                  const res = await onAddEmployee({
+                    code: `BGC-${String(employees.length + 1).padStart(3, '0')}`,
+                    fullName: issuedName,
+                    email: '',
+                    phone: formattedPhone,
                     position: locale === 'mn' ? 'Мэргэжилтэн' : 'Specialist',
                     department: newEmpDept,
                     role: 'employee',
                     baseSalary: Number(newEmpSalary) || 2500000,
                     allowances: 200000,
-                    remoteAllowed: false,
+                    remoteAllowed: newEmpRemote,
                     leaveBalance: 15,
                     active: true,
-                    shiftId: shifts[0].id,
+                    shiftId: shifts[0]?.id ?? 'shift-day',
+                    initialPassword: issuedPass,
                   });
+                  if (!res.ok) {
+                    setEmpError(res.message || 'Failed to create employee account.');
+                    return;
+                  }
+                  setIssuedCreds({
+                    name: issuedName,
+                    phone: res.phone || formattedPhone,
+                    password: issuedPass,
+                  });
+                  setCopiedCreds(false);
                   setNewEmpName('');
-                }}
-                className="rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                {t.addEmployee}
-              </button>
-            </div>
+                  setNewEmpPhone('');
+                  setNewEmpRemote(false);
+                  setNewEmpPassword(generateTempPassword(10));
+                } finally {
+                  setEmpBusy(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <input
+                  value={newEmpName}
+                  onChange={(e) => setNewEmpName(e.target.value)}
+                  required
+                  placeholder={locale === 'mn' ? 'Овог нэр' : 'Full name'}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  value={newEmpPhone}
+                  onChange={(e) => setNewEmpPhone(e.target.value)}
+                  required
+                  placeholder={locale === 'mn' ? 'Утас (жнь: 99112233)' : 'Phone (e.g. 99112233)'}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                />
+                <div className="relative flex items-center">
+                  <input
+                    type={showNewEmpPass ? 'text' : 'password'}
+                    value={newEmpPassword}
+                    onChange={(e) => setNewEmpPassword(e.target.value)}
+                    required
+                    minLength={6}
+                    placeholder={locale === 'mn' ? 'Анхны нууц үг' : 'Initial password'}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-16 py-2 text-sm font-mono-num"
+                  />
+                  <div className="absolute right-2 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowNewEmpPass((s) => !s)}
+                      aria-label="Toggle password visibility"
+                      className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    >
+                      {showNewEmpPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewEmpPassword(generateTempPassword(10))}
+                      title={locale === 'mn' ? 'Шинэ нууц үг үүсгэх' : 'Generate password'}
+                      className="p-1 text-blue-600 dark:text-blue-400 hover:text-blue-700"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <select
+                  value={newEmpDept}
+                  onChange={(e) => setNewEmpDept(e.target.value)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  <option value="Инженерчлэл">Инженерчлэл</option>
+                  <option value="Санхүү">Санхүү</option>
+                  <option value="Үйл ажиллагаа">Үйл ажиллагаа</option>
+                </select>
+                <input
+                  value={newEmpSalary}
+                  onChange={(e) => setNewEmpSalary(e.target.value)}
+                  type="number"
+                  placeholder={t.baseSalary}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={newEmpRemote}
+                    onChange={(e) => setNewEmpRemote(e.target.checked)}
+                    className="w-4 h-4 accent-blue-600"
+                  />
+                  {locale === 'mn'
+                    ? '100м бүсээс гадуур зайнаас ирц бүртгэх зөвшөөрөл'
+                    : 'Allow remote clock-in outside 100m geofence'}
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={empBusy}
+                  className="px-4 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  {empBusy
+                    ? locale === 'mn' ? 'Үүсгэж байна...' : 'Creating...'
+                    : t.addEmployee}
+                </button>
+              </div>
+            </form>
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-x-auto">
@@ -639,6 +816,7 @@ export function AdminDashboard({
                 <tr>
                   <th className="px-5 py-3 font-medium">ID</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Нэр' : 'Name'}</th>
+                  <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Утас' : 'Phone'}</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Хэлтэс' : 'Department'}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.baseSalary}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.remote}</th>
@@ -651,6 +829,9 @@ export function AdminDashboard({
                     <td className="px-5 py-3">
                       <div className="font-medium text-slate-900 dark:text-white">{e.fullName}</div>
                       <div className="text-xs text-slate-500">{e.position}</div>
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-300">
+                      {e.phone || '—'}
                     </td>
                     <td className="px-5 py-3 text-slate-600 dark:text-slate-300">{e.department}</td>
                     <td className="px-5 py-3 font-mono-num text-right">{formatMnt(e.baseSalary)}</td>
@@ -824,42 +1005,204 @@ export function AdminDashboard({
       )}
 
       {tab === 'locations' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-4">
-              {locale === 'mn' ? 'Зөвшөөрөгдсөн байршлууд' : 'Work Locations (Geofences)'}
-            </h3>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {locations.map((l) => (
-                <div key={l.id} className="py-3">
-                  <div className="text-sm font-medium text-slate-900 dark:text-white">{l.name}</div>
-                  <div className="text-xs text-slate-500 mt-0.5">{l.address}</div>
-                  <div className="text-xs font-mono-num text-slate-400 mt-0.5">
-                    {l.lat}, {l.lng} · {l.radiusMeters}m
-                  </div>
-                </div>
-              ))}
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {locale === 'mn' ? 'Газрын зураг дээр ажлын байршил сонгох' : 'Click the map to place a job location'}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {locale === 'mn'
+                    ? 'Зураг дээр дарж цэг тавина. Ажилчид сонгосон 100м бүс дотор ирц бүртгэнэ.'
+                    : 'Click any point on the map to set coordinates. Employees can clock in inside the 100m radius.'}
+                </p>
+              </div>
+              <GeofenceMap
+                locations={locations}
+                draftPin={{ lat: locLat, lng: locLng, radiusMeters: locRadius }}
+                center={[locLat, locLng]}
+                zoom={15}
+                heightClass="h-80"
+                onMapClick={(lat, lng) => {
+                  setLocLat(lat);
+                  setLocLng(lng);
+                }}
+              />
+              <div className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                Lat: {locLat.toFixed(6)} · Lng: {locLng.toFixed(6)} · Radius: {locRadius}m
+              </div>
             </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!locName.trim()) return;
+                setLocBusy(true);
+                setLocError(null);
+                try {
+                  await onAddLocation({
+                    name: locName.trim(),
+                    address: locAddress.trim() || 'Ulaanbaatar',
+                    lat: locLat,
+                    lng: locLng,
+                    radiusMeters: Math.max(20, Math.min(5000, Number(locRadius) || 100)),
+                  });
+                  setLocName('');
+                  setLocAddress('');
+                  setLocRadius(100);
+                } catch (err) {
+                  setLocError(err instanceof Error ? err.message : 'Failed to save location');
+                } finally {
+                  setLocBusy(false);
+                }
+              }}
+              className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
+            >
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {locale === 'mn' ? 'Шинэ ажлын байршил нэмэх' : 'Add Job Location'}
+              </h3>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">
+                  {locale === 'mn' ? 'Байршлын нэр' : 'Location name'}
+                </label>
+                <input
+                  value={locName}
+                  onChange={(e) => setLocName(e.target.value)}
+                  required
+                  placeholder={locale === 'mn' ? 'Жнь: BGC Төв оффис' : 'e.g. BGC HQ Site'}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">
+                  {locale === 'mn' ? 'Хаяг' : 'Address'}
+                </label>
+                <input
+                  value={locAddress}
+                  onChange={(e) => setLocAddress(e.target.value)}
+                  placeholder={locale === 'mn' ? 'СБД, 8-р хороо...' : 'District, street...'}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Lat</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={locLat}
+                    onChange={(e) => setLocLat(Number(e.target.value) || 0)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 text-xs font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Lng</label>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    value={locLng}
+                    onChange={(e) => setLocLng(Number(e.target.value) || 0)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 text-xs font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">
+                    {locale === 'mn' ? 'Радиус (м)' : 'Radius (m)'}
+                  </label>
+                  <input
+                    type="number"
+                    min={20}
+                    max={5000}
+                    value={locRadius}
+                    onChange={(e) => setLocRadius(Number(e.target.value) || 100)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 text-xs font-mono-num"
+                  />
+                </div>
+              </div>
+              {locError && (
+                <div className="px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 break-words">
+                  {locError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={locBusy}
+                className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                {locBusy
+                  ? locale === 'mn' ? 'Хадгалж байна...' : 'Saving...'
+                  : locale === 'mn' ? 'Байршил хадгалах' : 'Save Job Location'}
+              </button>
+            </form>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-4">
-              {locale === 'mn' ? 'Ээлжийн загварууд' : 'Shift Templates'}
-            </h3>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {shifts.map((s) => (
-                <div key={s.id} className="py-3 flex items-center justify-between">
-                  <div>
-                    <div className="text-sm font-medium text-slate-900 dark:text-white">{s.name}</div>
-                    <div className="text-xs text-slate-500">
-                      {s.breakMinutes}м {t.breakMin} · {s.graceMinutes}м {t.graceMin}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-4">
+                {locale === 'mn' ? 'Зөвшөөрөгдсөн байршлууд' : 'Work Locations (Geofences)'} ({locations.length})
+              </h3>
+              {locations.length === 0 ? (
+                <div className="space-y-3 text-sm text-slate-500 dark:text-slate-400">
+                  <p>
+                    {locale === 'mn' ? 'Одоогоор ажлын байршил нэмээгүй байна.' : 'No job locations added yet.'}
+                  </p>
+                  {onSeedDefaultLocations && (
+                    <button
+                      type="button"
+                      onClick={() => void onSeedDefaultLocations()}
+                      className="px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold hover:bg-blue-100 dark:hover:bg-blue-950/70 transition-colors"
+                    >
+                      {locale === 'mn'
+                        ? 'Жишиг 2 байршил нэмэх (100м)'
+                        : 'Add 2 default Ulaanbaatar sites (100m)'}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {locations.map((l) => (
+                    <div key={l.id} className="py-3 flex items-start justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium text-slate-900 dark:text-white">{l.name}</div>
+                        <div className="text-xs text-slate-500 mt-0.5">{l.address}</div>
+                        <div className="text-xs font-mono-num text-slate-400 mt-0.5">
+                          {l.lat.toFixed(5)}, {l.lng.toFixed(5)} · {l.radiusMeters}m
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => onDeleteLocation(l.id)}
+                        aria-label={`Delete ${l.name}`}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-4">
+                {locale === 'mn' ? 'Ээлжийн загварууд' : 'Shift Templates'}
+              </h3>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {shifts.map((s) => (
+                  <div key={s.id} className="py-3 flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-medium text-slate-900 dark:text-white">{s.name}</div>
+                      <div className="text-xs text-slate-500">
+                        {s.breakMinutes}м {t.breakMin} · {s.graceMinutes}м {t.graceMin}
+                      </div>
+                    </div>
+                    <div className="font-mono-num text-sm font-semibold">
+                      {s.startTime} – {s.endTime}
                     </div>
                   </div>
-                  <div className="font-mono-num text-sm font-semibold">
-                    {s.startTime} – {s.endTime}
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
         </div>

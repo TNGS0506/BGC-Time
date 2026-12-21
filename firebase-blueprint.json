@@ -1,0 +1,212 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Marks a verified Firebase user UID as an administrator for BGC Defence.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "BootstrapClaim": {
+      "title": "BootstrapClaim",
+      "description": "One-time lock document created atomically when the first company admin claims the workspace.",
+      "type": "object",
+      "properties": {
+        "claimedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["claimedBy", "claimedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII employee directory profile for BGC Time.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "role": { "type": "string", "enum": ["employee", "admin"] },
+        "department": { "type": "string", "maxLength": 80 },
+        "position": { "type": "string", "maxLength": 80 },
+        "baseSalary": { "type": "number" },
+        "allowances": { "type": "number" },
+        "remoteAllowed": { "type": "boolean" },
+        "leaveBalance": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "code", "role", "department", "position", "baseSalary", "allowances", "remoteAllowed", "leaveBalance", "active", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing email and phone for a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "email", "phone", "createdAt", "updatedAt"]
+    },
+    "JobLocation": {
+      "title": "JobLocation",
+      "description": "Admin-defined workplace geofence with coordinates and radius in meters (default 100m).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 240 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "address", "lat", "lng", "radiusMeters", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Employee clock-in and clock-out attendance record verified against job location geofences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "workDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "clockInIso": { "type": "string", "maxLength": 40 },
+        "clockOutIso": { "type": "string", "maxLength": 40 },
+        "inLat": { "type": "number" },
+        "inLng": { "type": "number" },
+        "distanceMeters": { "type": "number" },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 120 },
+        "insideGeofence": { "type": "boolean" },
+        "isRemote": { "type": "boolean" },
+        "isMockLocation": { "type": "boolean" },
+        "lateMinutes": { "type": "number" },
+        "earlyLeaveMinutes": { "type": "number" },
+        "workedMinutes": { "type": "number" },
+        "overtimeMinutes": { "type": "number" },
+        "source": { "type": "string", "enum": ["web", "offline_sync", "admin_manual", "request_correction"] },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "employeeName", "workDate", "clockInIso", "inLat", "inLng", "distanceMeters", "insideGeofence", "isRemote", "isMockLocation", "lateMinutes", "earlyLeaveMinutes", "workedMinutes", "overtimeMinutes", "source", "createdAt", "updatedAt"]
+    },
+    "WorkRequest": {
+      "title": "WorkRequest",
+      "description": "Employee leave, overtime, business trip, or forgot-to-clock request.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "type": { "type": "string", "enum": ["leave_annual", "leave_sick", "leave_unpaid", "overtime", "business_trip", "forgot_clock"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "startDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "endDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "approverComment": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "employeeName", "type", "status", "startDate", "endDate", "reason", "createdAt", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Organization announcement posted by administrators.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "department": { "type": "string", "maxLength": 80 },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "authorId", "createdAt", "updatedAt"]
+    },
+    "OrgSettings": {
+      "title": "OrgSettings",
+      "description": "Organization-wide attendance and payroll configuration for BGC Defence.",
+      "type": "object",
+      "properties": {
+        "orgName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "graceMinutes": { "type": "number" },
+        "overtimeMultiplier": { "type": "number" },
+        "selfieRequired": { "type": "boolean" },
+        "geofenceStrict": { "type": "boolean" },
+        "lateDeductPerMin": { "type": "number" },
+        "standardMonthlyHours": { "type": "number" },
+        "socialInsuranceRate": { "type": "number" },
+        "incomeTaxRate": { "type": "number" },
+        "personalTaxCredit": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orgName", "timezone", "graceMinutes", "overtimeMultiplier", "selfieRequired", "geofenceStrict", "lateDeductPerMin", "standardMonthlyHours", "socialInsuranceRate", "incomeTaxRate", "personalTaxCredit", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin audit log entry.",
+      "type": "object",
+      "properties": {
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "entity": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorId", "actorName", "entity", "action", "detail", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Stores verified administrator UIDs."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Stores non-PII employee directory profiles."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Stores isolated PII (email and phone) accessible only to owner or admin."
+    },
+    "/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/JobLocation" },
+      "description": "Stores admin-managed workplace geofences (default 100m radius)."
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Stores employee attendance logs verified against job locations."
+    },
+    "/requests/{requestId}": {
+      "schema": { "$ref": "#/entities/WorkRequest" },
+      "description": "Stores employee leave, overtime, trip, and time-correction requests."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Stores company announcements posted by admins."
+    },
+    "/settings/org": {
+      "schema": { "$ref": "#/entities/OrgSettings" },
+      "description": "Stores BGC Defence organization configuration."
+    },
+    "/settings/bootstrap": {
+      "schema": { "$ref": "#/entities/BootstrapClaim" },
+      "description": "One-time lock preventing subsequent self-claims of the admin role."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Stores immutable audit trail records for admin actions."
+    }
+  }
+}

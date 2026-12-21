@@ -116,7 +116,7 @@ export const INITIAL_LOCATIONS: WorkLocation[] = [
     address: 'СБД, 8-р хороо, Сүхбаатарын талбай 2',
     lat: 47.9185,
     lng: 106.9176,
-    radiusMeters: 150,
+    radiusMeters: 100,
   },
   {
     id: 'loc-khan',
@@ -124,7 +124,7 @@ export const INITIAL_LOCATIONS: WorkLocation[] = [
     address: 'ХУД, 15-р хороо, Махатма Ганди гудамж',
     lat: 47.9012,
     lng: 106.9125,
-    radiusMeters: 200,
+    radiusMeters: 100,
   },
 ];
 

@@ -1,0 +1,434 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Primitive Helpers
+    // ------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (
+          request.auth.token.email == 'tengis.gantulga@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isCompanyMember() {
+      return isAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid))
+      );
+    }
+
+    function isBootstrapUnclaimed() {
+      return !exists(/databases/$(database)/documents/settings/bootstrap);
+    }
+
+    function isValidDateStr(v) {
+      return v is string && v.size() == 10 && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // ------------------------------------------------------------------------
+    // Validation Blueprints
+    // ------------------------------------------------------------------------
+    function isValidAdminMarker(data, userId) {
+      return data.keys().hasAll(['uid', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'grantedAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidBootstrapClaim(data) {
+      return data.keys().hasAll(['claimedBy', 'claimedAt']) &&
+        data.keys().hasOnly(['claimedBy', 'claimedAt']) &&
+        isValidId(data.claimedBy) &&
+        data.claimedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'code', 'role', 'department',
+          'position', 'baseSalary', 'allowances', 'remoteAllowed',
+          'leaveBalance', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'code', 'role', 'department',
+          'position', 'baseSalary', 'allowances', 'remoteAllowed',
+          'leaveBalance', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
+        data.role in ['employee', 'admin'] &&
+        data.department is string && data.department.size() <= 80 &&
+        data.position is string && data.position.size() <= 80 &&
+        data.baseSalary is number && data.baseSalary >= 0 && data.baseSalary <= 100000000 &&
+        data.allowances is number && data.allowances >= 0 && data.allowances <= 50000000 &&
+        data.remoteAllowed is bool &&
+        data.leaveBalance is number && data.leaveBalance >= 0 && data.leaveBalance <= 120 &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateInfo(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'phone', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'phone', 'createdAt', 'updatedAt']) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.email is string && data.email.size() <= 200 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidJobLocation(data) {
+      return data.keys().hasAll([
+          'name', 'address', 'lat', 'lng', 'radiusMeters',
+          'active', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'address', 'lat', 'lng', 'radiusMeters',
+          'active', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.address is string && data.address.size() <= 240 &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.radiusMeters is number && data.radiusMeters >= 20 && data.radiusMeters <= 5000 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll([
+          'userId', 'employeeName', 'workDate', 'clockInIso',
+          'inLat', 'inLng', 'distanceMeters', 'insideGeofence',
+          'isRemote', 'isMockLocation', 'lateMinutes', 'earlyLeaveMinutes',
+          'workedMinutes', 'overtimeMinutes', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'employeeName', 'workDate', 'clockInIso', 'clockOutIso',
+          'inLat', 'inLng', 'distanceMeters', 'locationId', 'locationName',
+          'insideGeofence', 'isRemote', 'isMockLocation', 'lateMinutes',
+          'earlyLeaveMinutes', 'workedMinutes', 'overtimeMinutes',
+          'source', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+        isValidDateStr(data.workDate) &&
+        data.clockInIso is string && data.clockInIso.size() >= 10 && data.clockInIso.size() <= 40 &&
+        isValidOptionalString(data, 'clockOutIso', 40) &&
+        data.inLat is number && data.inLat >= -90 && data.inLat <= 90 &&
+        data.inLng is number && data.inLng >= -180 && data.inLng <= 180 &&
+        data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 20000000 &&
+        isValidOptionalString(data, 'locationId', 128) &&
+        isValidOptionalString(data, 'locationName', 120) &&
+        data.insideGeofence is bool &&
+        data.isRemote is bool &&
+        data.isMockLocation is bool &&
+        data.lateMinutes is number && data.lateMinutes >= 0 && data.lateMinutes <= 1440 &&
+        data.earlyLeaveMinutes is number && data.earlyLeaveMinutes >= 0 && data.earlyLeaveMinutes <= 1440 &&
+        data.workedMinutes is number && data.workedMinutes >= 0 && data.workedMinutes <= 1440 &&
+        data.overtimeMinutes is number && data.overtimeMinutes >= 0 && data.overtimeMinutes <= 1440 &&
+        data.source in ['web', 'offline_sync', 'admin_manual', 'request_correction'] &&
+        isValidOptionalString(data, 'notes', 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkRequest(data) {
+      return data.keys().hasAll([
+          'userId', 'employeeName', 'type', 'status',
+          'startDate', 'endDate', 'reason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'employeeName', 'type', 'status',
+          'startDate', 'endDate', 'reason', 'approverComment',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+        data.type in ['leave_annual', 'leave_sick', 'leave_unpaid', 'overtime', 'business_trip', 'forgot_clock'] &&
+        data.status in ['pending', 'approved', 'rejected', 'cancelled'] &&
+        isValidDateStr(data.startDate) &&
+        isValidDateStr(data.endDate) &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500 &&
+        isValidOptionalString(data, 'approverComment', 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['title', 'body', 'authorId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['title', 'body', 'department', 'authorId', 'createdAt', 'updatedAt']) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 1000 &&
+        isValidOptionalString(data, 'department', 80) &&
+        isValidId(data.authorId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrgSettings(data) {
+      return data.keys().hasAll([
+          'orgName', 'timezone', 'graceMinutes', 'overtimeMultiplier',
+          'selfieRequired', 'geofenceStrict', 'lateDeductPerMin',
+          'standardMonthlyHours', 'socialInsuranceRate', 'incomeTaxRate',
+          'personalTaxCredit', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orgName', 'timezone', 'graceMinutes', 'overtimeMultiplier',
+          'selfieRequired', 'geofenceStrict', 'lateDeductPerMin',
+          'standardMonthlyHours', 'socialInsuranceRate', 'incomeTaxRate',
+          'personalTaxCredit', 'updatedAt'
+        ]) &&
+        data.orgName is string && data.orgName.size() >= 1 && data.orgName.size() <= 120 &&
+        data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64 &&
+        data.graceMinutes is number && data.graceMinutes >= 0 && data.graceMinutes <= 180 &&
+        data.overtimeMultiplier is number && data.overtimeMultiplier >= 1 && data.overtimeMultiplier <= 5 &&
+        data.selfieRequired is bool &&
+        data.geofenceStrict is bool &&
+        data.lateDeductPerMin is number && data.lateDeductPerMin >= 0 && data.lateDeductPerMin <= 100000 &&
+        data.standardMonthlyHours is number && data.standardMonthlyHours >= 1 && data.standardMonthlyHours <= 300 &&
+        data.socialInsuranceRate is number && data.socialInsuranceRate >= 0 && data.socialInsuranceRate <= 0.5 &&
+        data.incomeTaxRate is number && data.incomeTaxRate >= 0 && data.incomeTaxRate <= 0.5 &&
+        data.personalTaxCredit is number && data.personalTaxCredit >= 0 && data.personalTaxCredit <= 1000000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorId', 'actorName', 'entity', 'action', 'detail', 'createdAt']) &&
+        data.keys().hasOnly(['actorId', 'actorName', 'entity', 'action', 'detail', 'createdAt']) &&
+        isValidId(data.actorId) &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100 &&
+        data.entity is string && data.entity.size() >= 1 && data.entity.size() <= 60 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 40 &&
+        data.detail is string && data.detail.size() >= 1 && data.detail.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------------
+    // Collection Rules
+    // ------------------------------------------------------------------------
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isValidAdminMarker(incoming(), userId) &&
+        incoming().grantedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            request.auth.uid == userId &&
+            isBootstrapUnclaimed() &&
+            existsAfter(/databases/$(database)/documents/settings/bootstrap) &&
+            getAfter(/databases/$(database)/documents/settings/bootstrap).data.claimedBy == request.auth.uid
+          )
+        );
+      allow update, delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isAdmin() &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isSignedIn() &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Strictly isolated PII subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isValidId(userId) && docId == 'info' &&
+          isAdmin() &&
+          isValidPrivateInfo(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && docId == 'info' &&
+          isAdmin() &&
+          isValidPrivateInfo(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'updatedAt']);
+        allow delete: if isValidId(userId) && docId == 'info' && isAdmin();
+      }
+    }
+
+    match /locations/{locationId} {
+      allow get: if isValidId(locationId) && isCompanyMember();
+      allow list: if isCompanyMember() && (resource.data.active == true || isAdmin());
+      allow create: if isValidId(locationId) && isAdmin() &&
+        isValidJobLocation(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(locationId) && isAdmin() &&
+        isValidJobLocation(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'lat', 'lng', 'radiusMeters', 'active', 'updatedAt']);
+      allow delete: if isValidId(locationId) && isAdmin();
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isValidId(recordId) && isCompanyMember() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isCompanyMember() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(recordId) && isCompanyMember() &&
+        isValidAttendance(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid && incoming().source in ['web', 'offline_sync'])
+        );
+      allow update: if isValidId(recordId) && isCompanyMember() &&
+        isValidAttendance(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            !('clockOutIso' in existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['clockOutIso', 'workedMinutes', 'earlyLeaveMinutes', 'overtimeMinutes', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    match /requests/{requestId} {
+      allow get: if isValidId(requestId) && isCompanyMember() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isCompanyMember() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(requestId) && isCompanyMember() &&
+        isValidWorkRequest(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid && incoming().status == 'pending')
+        );
+      allow update: if isValidId(requestId) && isCompanyMember() &&
+        isValidWorkRequest(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && isCompanyMember();
+      allow list: if isCompanyMember();
+      allow create: if isValidId(announcementId) && isAdmin() &&
+        isValidAnnouncement(incoming()) &&
+        incoming().authorId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId) && isAdmin() &&
+        isValidAnnouncement(incoming()) &&
+        incoming().authorId == existing().authorId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'department', 'updatedAt']);
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    match /settings/bootstrap {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isBootstrapUnclaimed() &&
+        isValidBootstrapClaim(incoming()) &&
+        incoming().claimedBy == request.auth.uid &&
+        incoming().claimedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get: if settingId == 'org' && isCompanyMember();
+      allow list: if false;
+      allow create: if settingId == 'org' && isAdmin() &&
+        isValidOrgSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if settingId == 'org' && isAdmin() &&
+        isValidOrgSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() &&
+        isValidAuditLog(incoming()) &&
+        incoming().actorId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

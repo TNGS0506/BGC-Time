@@ -3,6 +3,7 @@ import {
   Calendar as CalendarIcon,
   CheckCircle2,
   Clock,
+  Crosshair,
   Fingerprint,
   LogOut,
   MapPin,
@@ -24,6 +25,7 @@ import {
   formatUbClock,
   formatUbTime,
 } from '../data/timelyData';
+import { GeofenceMap } from './GeofenceMap';
 
 interface ClockViewProps {
   locale: Locale;
@@ -42,8 +44,12 @@ interface ClockViewProps {
     isRemote: boolean;
     isMockLocation: boolean;
     distanceMeters: number;
-  }) => { ok: boolean; message: string };
-  onClockOut: (recordId: string) => { ok: boolean; message: string };
+    locationId?: string;
+    locationName?: string;
+  }) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string };
+  onClockOut: (
+    recordId: string,
+  ) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string };
 }
 
 export function ClockView({
@@ -61,43 +67,84 @@ export function ClockView({
 }: ClockViewProps) {
   const t = COPY[locale];
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [scenario, setScenario] = useState<'office' | 'outside' | 'mock'>('office');
+  const [scenario, setScenario] = useState<'custom' | 'office' | 'outside' | 'mock'>('office');
+  const [pin, setPin] = useState<{ lat: number; lng: number }>({
+    lat: locations[0]?.lat ?? 47.9185,
+    lng: locations[0]?.lng ?? 106.9176,
+  });
   const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
+  // Keep pin synced when first location loads from Firestore
+  useEffect(() => {
+    if (scenario === 'office' && locations[0]) {
+      setPin({ lat: locations[0].lat, lng: locations[0].lng });
+    }
+  }, [locations, scenario]);
+
   const myRecords = records.filter((r) => r.userId === employee.id);
   const openRecord = myRecords.find((r) => r.clockOutUtc === null) ?? null;
   const pendingCount = records.filter((r) => r.pendingSync).length;
 
-  const coords =
-    scenario === 'office'
-      ? { lat: 47.9186, lng: 106.9175 }
-      : scenario === 'outside'
-      ? { lat: 47.9032, lng: 106.9295 }
-      : { lat: 47.9185, lng: 106.9176 };
+  const geo = evaluateGeofence(pin.lat, pin.lng, locations);
+  const activeRadius = geo.location?.radiusMeters ?? 100;
 
-  const geo = evaluateGeofence(coords.lat, coords.lng, locations);
-
-  const handleAction = () => {
-    if (openRecord) {
-      const res = onClockOut(openRecord.id);
-      setFeedback({ text: res.message, error: !res.ok });
-    } else {
-      const isMock = scenario === 'mock';
-      const isRemote = !geo.inside && employee.remoteAllowed;
-      const res = onClockIn({
-        lat: coords.lat,
-        lng: coords.lng,
-        insideGeofence: geo.inside,
-        isRemote,
-        isMockLocation: isMock,
-        distanceMeters: geo.distanceMeters,
+  const handleUseRealGps = () => {
+    if (!navigator.geolocation) {
+      setFeedback({
+        text: locale === 'mn' ? 'Төхөөрөмж GPS дэмжихгүй байна.' : 'Geolocation is not supported on this device.',
+        error: true,
       });
-      setFeedback({ text: res.message, error: !res.ok || isMock });
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setScenario('custom');
+        setPin({
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        });
+        setFeedback({
+          text: locale === 'mn' ? 'Бодит GPS байршил авлаа.' : 'Updated to your current GPS position.',
+          error: false,
+        });
+      },
+      (err) => {
+        setFeedback({ text: err.message, error: true });
+      },
+      { enableHighAccuracy: true, timeout: 10000 },
+    );
+  };
+
+  const handleAction = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (openRecord) {
+        const res = await onClockOut(openRecord.id);
+        setFeedback({ text: res.message, error: !res.ok });
+      } else {
+        const isMock = scenario === 'mock';
+        const isRemote = !geo.inside && employee.remoteAllowed;
+        const res = await onClockIn({
+          lat: pin.lat,
+          lng: pin.lng,
+          insideGeofence: geo.inside,
+          isRemote,
+          isMockLocation: isMock,
+          distanceMeters: Number.isFinite(geo.distanceMeters) ? geo.distanceMeters : 0,
+          locationId: geo.location?.id,
+          locationName: geo.location?.name,
+        });
+        setFeedback({ text: res.message, error: !res.ok || isMock });
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -109,7 +156,7 @@ export function ClockView({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {/* Main Clock Anchor */}
-      <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center">
+      <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center">
         <div className="w-full flex flex-wrap items-center justify-between gap-3 mb-6">
           <div className="text-left">
             <div className="text-sm font-medium text-slate-500 dark:text-slate-400">
@@ -160,8 +207,9 @@ export function ClockView({
 
         {/* Large Circular Clock Button */}
         <button
-          onClick={handleAction}
-          className={`mt-8 mb-6 w-52 h-52 sm:w-56 sm:h-56 rounded-full flex flex-col items-center justify-center gap-3 text-white font-semibold shadow-lg transition-transform active:scale-[0.97] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-500/40 ${
+          onClick={() => void handleAction()}
+          disabled={busy}
+          className={`mt-8 mb-6 w-52 h-52 sm:w-56 sm:h-56 rounded-full flex flex-col items-center justify-center gap-3 text-white font-semibold shadow-lg transition-transform active:scale-[0.97] disabled:opacity-70 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-500/40 ${
             openRecord
               ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-600/20'
               : 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/25'
@@ -173,9 +221,31 @@ export function ClockView({
             <Fingerprint className="w-11 h-11" strokeWidth={1.75} />
           )}
           <span className="text-xl tracking-tight">
-            {openRecord ? t.clockOut : t.clockIn}
+            {busy
+              ? locale === 'mn'
+                ? 'Хадгалж байна...'
+                : 'Saving...'
+              : openRecord
+              ? t.clockOut
+              : t.clockIn}
           </span>
         </button>
+
+        <div
+          className={`text-xs font-semibold mb-3 ${
+            geo.inside
+              ? 'text-emerald-700 dark:text-emerald-400'
+              : 'text-rose-700 dark:text-rose-400'
+          }`}
+        >
+          {locations.length === 0
+            ? locale === 'mn'
+              ? 'Админ ажлын байршил нэмээгүй байна.'
+              : 'No job locations configured yet.'
+            : geo.inside
+            ? `${locale === 'mn' ? 'Зөвшөөрөгдсөн бүсэд байна' : 'Inside geofence'} (${Math.round(geo.distanceMeters)}м / ${activeRadius}м)`
+            : `${locale === 'mn' ? 'Бүсээс гадуур' : 'Outside geofence'} (${Math.round(geo.distanceMeters)}м / ${activeRadius}м)`}
+        </div>
 
         {pendingCount > 0 && (
           <div className="text-xs font-medium text-amber-700 dark:text-amber-400 mb-3">
@@ -214,46 +284,96 @@ export function ClockView({
         </div>
       </div>
 
-      {/* Geofence & Weekly Schedule Column */}
-      <div className="lg:col-span-5 flex flex-col gap-6">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-1">
-            {t.gpsScenario}
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
-            {geo.location?.name} · <span className="font-mono-num">{Math.round(geo.distanceMeters)} м</span>
-            {' · '}
-            {employee.remoteAllowed
-              ? locale === 'mn'
-                ? 'Зайнаас зөвшөөрсөн'
-                : 'Remote allowed'
-              : locale === 'mn'
-              ? 'Зөвхөн оффис'
-              : 'On-site only'}
-          </p>
+      {/* Interactive Location Simulation Map + Weekly Schedule */}
+      <div className="lg:col-span-6 flex flex-col gap-6">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {t.gpsScenario}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {locale === 'mn'
+                  ? 'Газрын зураг дээр дарж байршлаа шилжүүлнэ (цэнхэр тойрог = 100м бүс)'
+                  : 'Click anywhere on the map to move your pin (blue circle = job radius)'}
+              </p>
+            </div>
+            <button
+              onClick={handleUseRealGps}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              {locale === 'mn' ? 'Миний GPS' : 'My GPS'}
+            </button>
+          </div>
 
-          <div className="flex flex-col gap-2">
+          <GeofenceMap
+            locations={locations}
+            userPosition={pin}
+            userInside={geo.inside}
+            center={[locations[0]?.lat ?? 47.9185, locations[0]?.lng ?? 106.9176]}
+            zoom={16}
+            heightClass="h-72"
+            onMapClick={(lat, lng) => {
+              setScenario('custom');
+              setPin({ lat, lng });
+            }}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="font-mono-num">
+              Pin: {pin.lat.toFixed(5)}, {pin.lng.toFixed(5)}
+            </span>
+            <span>
+              {geo.location?.name ?? '—'} ·{' '}
+              <span className="font-mono-num">
+                {Number.isFinite(geo.distanceMeters) ? `${Math.round(geo.distanceMeters)}m` : '—'}
+              </span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
             {[
-              { id: 'office' as const, label: t.gpsOffice },
-              { id: 'outside' as const, label: t.gpsOutside },
-              { id: 'mock' as const, label: t.gpsMock },
+              {
+                id: 'office' as const,
+                label: locale === 'mn' ? 'Ажлын бүсэд' : 'Inside site',
+                onClick: () => {
+                  setScenario('office');
+                  if (locations[0]) setPin({ lat: locations[0].lat, lng: locations[0].lng });
+                },
+              },
+              {
+                id: 'outside' as const,
+                label: locale === 'mn' ? 'Гадуур (250м)' : 'Outside (250m)',
+                onClick: () => {
+                  setScenario('outside');
+                  const base = locations[0] ?? { lat: 47.9185, lng: 106.9176 };
+                  setPin({
+                    lat: Number((base.lat + 0.0022).toFixed(6)),
+                    lng: Number((base.lng + 0.0012).toFixed(6)),
+                  });
+                },
+              },
+              {
+                id: 'mock' as const,
+                label: t.gpsMock,
+                onClick: () => {
+                  setScenario('mock');
+                  if (locations[0]) setPin({ lat: locations[0].lat, lng: locations[0].lng });
+                },
+              },
             ].map((opt) => (
               <button
                 key={opt.id}
-                onClick={() => setScenario(opt.id)}
-                className={`w-full flex items-center justify-between px-4 py-2.5 rounded-xl text-sm border text-left transition-colors ${
+                onClick={opt.onClick}
+                className={`px-3 py-2 rounded-xl text-xs border transition-colors inline-flex items-center justify-center gap-1.5 ${
                   scenario === opt.id
-                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
+                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-semibold'
                     : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300'
                 }`}
               >
-                <span className="flex items-center gap-2">
-                  <MapPin className="w-4 h-4 shrink-0" />
-                  {opt.label}
-                </span>
-                <span className="text-xs opacity-75">
-                  {scenario === opt.id ? (locale === 'mn' ? 'Идэвхтэй' : 'Active') : ''}
-                </span>
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{opt.label}</span>
               </button>
             ))}
           </div>

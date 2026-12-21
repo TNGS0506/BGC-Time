@@ -1,7 +1,29 @@
-import { useEffect, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  User,
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signOut,
+  updatePassword,
+} from 'firebase/auth';
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { KeyRound, LogOut, Moon, Sun, X } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ClockView, HistoryView } from './components/ClockAndHistory';
+import { LoginGate } from './components/LoginGate';
 import { EmployeePayrollView, RequestsView } from './components/RequestsAndPayroll';
 import {
   Announcement,
@@ -9,24 +31,75 @@ import {
   AuditEntry,
   COPY,
   Employee,
-  INITIAL_ANNOUNCEMENTS,
-  INITIAL_ATTENDANCE,
-  INITIAL_AUDIT,
-  INITIAL_EMPLOYEES,
   INITIAL_LOCATIONS,
   INITIAL_ORG_SETTINGS,
-  INITIAL_REQUESTS,
   INITIAL_SHIFTS,
   Locale,
   OrgSettings,
   RequestType,
-  UserRole,
+  WorkLocation,
   WorkRequest,
   downloadCsv,
   formatUbTime,
 } from './data/timelyData';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  OperationType,
+  auth,
+  db,
+  formatPhoneDisplay,
+  getSecondaryAuth,
+  handleFirestoreError,
+  phoneToAuthEmail,
+} from './lib/firebase';
 
 type MainView = 'clock' | 'history' | 'requests' | 'payroll' | 'admin';
+
+interface PendingOfflineClockIn {
+  id: string;
+  userId: string;
+  employeeName: string;
+  workDate: string;
+  clockInIso: string;
+  inLat: number;
+  inLng: number;
+  distanceMeters: number;
+  locationId?: string;
+  locationName?: string;
+  insideGeofence: boolean;
+  isRemote: boolean;
+  isMockLocation: boolean;
+}
+
+const OFFLINE_QUEUE_KEY = 'bgc_time_offline_queue_v1';
+
+function ubTodayDateStr(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function tsToIso(val: unknown): string {
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof val === 'string' && val.length > 0) return val;
+  return new Date().toISOString();
+}
+
+function displayIdentifier(user: User | null, profilePhone?: string): string {
+  if (profilePhone) return profilePhone;
+  const email = user?.email ?? '';
+  if (email.endsWith('@phone.bgctime.mn')) {
+    return formatPhoneDisplay(email.split('@')[0]);
+  }
+  return email;
+}
+
+function loadOfflineQueue(): PendingOfflineClockIn[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+    return raw ? (JSON.parse(raw) as PendingOfflineClockIn[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>(() => {
@@ -34,37 +107,34 @@ export default function App() {
     return saved === 'en' ? 'en' : 'mn';
   });
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('bgc_time_dark') === 'true');
-  const [role, setRole] = useState<UserRole>('admin');
-  const [view, setView] = useState<MainView>('admin');
+  const [view, setView] = useState<MainView>('clock');
   const [isOffline, setIsOffline] = useState(false);
 
-  const [employees, setEmployees] = useState<Employee[]>(() => {
-    try {
-      const s = localStorage.getItem('bgc_time_employees');
-      return s ? JSON.parse(s) : INITIAL_EMPLOYEES;
-    } catch {
-      return INITIAL_EMPLOYEES;
-    }
-  });
-  const [records, setRecords] = useState<AttendanceRecord[]>(() => {
-    try {
-      const s = localStorage.getItem('bgc_time_records');
-      return s ? JSON.parse(s) : INITIAL_ATTENDANCE;
-    } catch {
-      return INITIAL_ATTENDANCE;
-    }
-  });
-  const [requests, setRequests] = useState<WorkRequest[]>(() => {
-    try {
-      const s = localStorage.getItem('bgc_time_requests');
-      return s ? JSON.parse(s) : INITIAL_REQUESTS;
-    } catch {
-      return INITIAL_REQUESTS;
-    }
-  });
-  const [announcements, setAnnouncements] = useState<Announcement[]>(INITIAL_ANNOUNCEMENTS);
-  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>(INITIAL_AUDIT);
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [profileReady, setProfileReady] = useState(false);
+  const [profileTrigger, setProfileTrigger] = useState(0);
+  const [loginExternalError, setLoginExternalError] = useState<string | null>(null);
+  const [dbBanner, setDbBanner] = useState<string | null>(null);
+  const bootstrapInProgressRef = useRef(false);
+
+  const [ownProfile, setOwnProfile] = useState<Employee | null>(null);
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employeePhones, setEmployeePhones] = useState<Record<string, string>>({});
+  const [locations, setLocations] = useState<WorkLocation[]>([]);
+  const [remoteRecords, setRemoteRecords] = useState<AttendanceRecord[]>([]);
+  const [offlineQueue, setOfflineQueue] = useState<PendingOfflineClockIn[]>(loadOfflineQueue);
+  const [requests, setRequests] = useState<WorkRequest[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
   const [settings, setSettings] = useState<OrgSettings>(INITIAL_ORG_SETTINGS);
+
+  const [showPassModal, setShowPassModal] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passBusy, setPassBusy] = useState(false);
+  const [passFeedback, setPassFeedback] = useState<{ text: string; error: boolean } | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -76,48 +146,556 @@ export default function App() {
   }, [locale]);
 
   useEffect(() => {
-    localStorage.setItem('bgc_time_employees', JSON.stringify(employees));
-  }, [employees]);
+    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
+  }, [offlineQueue]);
 
+  // 1. Auth listener (mandatory login gate)
   useEffect(() => {
-    localStorage.setItem('bgc_time_records', JSON.stringify(records));
-  }, [records]);
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        setIsAdmin(false);
+        setProfileReady(false);
+        setOwnProfile(null);
+        setEmployees([]);
+        setEmployeePhones({});
+        setLocations([]);
+        setRemoteRecords([]);
+        setRequests([]);
+        setAnnouncements([]);
+        setAuditLogs([]);
+        setDbBanner(null);
+        setShowPassModal(false);
+      }
+    });
+    return () => unsub();
+  }, []);
 
+  // 2. Verify signed-in user belongs to the company (created by admin or initial bootstrap)
   useEffect(() => {
-    localStorage.setItem('bgc_time_requests', JSON.stringify(requests));
-  }, [requests]);
+    if (!authReady || !firebaseUser) return;
+    if (bootstrapInProgressRef.current) return;
+    let cancelled = false;
+
+    const loadUserProfile = async () => {
+      setProfileReady(false);
+      setDbBanner(null);
+      const uid = firebaseUser.uid;
+      const email = firebaseUser.email ?? '';
+
+      let adminFlag = Boolean(firebaseUser.emailVerified && email === BOOTSTRAPPED_ADMIN_EMAIL);
+      if (!adminFlag) {
+        try {
+          const adminSnap = await getDoc(doc(db, 'admins', uid));
+          adminFlag = adminSnap.exists();
+        } catch {
+          adminFlag = false;
+        }
+      }
+
+      try {
+        const userSnap = await getDoc(doc(db, 'users', uid));
+        if (!userSnap.exists()) {
+          if (!cancelled) {
+            setLoginExternalError(
+              locale === 'mn'
+                ? 'Энэ бүртгэлийг компанийн админ идэвхжүүлээгүй байна. Админтай холбогдоно уу.'
+                : 'This account has not been activated by your company admin.',
+            );
+          }
+          await signOut(auth);
+          return;
+        }
+
+        let phoneVal = '';
+        try {
+          const privSnap = await getDoc(doc(db, 'users', uid, 'private', 'info'));
+          if (privSnap.exists()) {
+            phoneVal = String(privSnap.data().phone ?? '');
+          }
+        } catch {
+          // Ignore optional private read issues
+        }
+
+        const d = userSnap.data();
+        const isUserActive = d.active !== false;
+        if (!isUserActive && !adminFlag) {
+          if (!cancelled) {
+            setLoginExternalError(
+              locale === 'mn'
+                ? 'Таны бүртгэлийг түр хаасан байна.'
+                : 'Your account has been deactivated by your company admin.',
+            );
+          }
+          await signOut(auth);
+          return;
+        }
+
+        if (!cancelled) {
+          setIsAdmin(adminFlag);
+          if (adminFlag) {
+            setView('admin');
+          } else {
+            setView((prev) => (prev === 'admin' ? 'clock' : prev));
+          }
+          setOwnProfile({
+            id: userSnap.id,
+            code: String(d.code ?? 'BGC-000'),
+            fullName: String(d.displayName ?? displayIdentifier(firebaseUser, phoneVal)),
+            email: email.endsWith('@phone.bgctime.mn') ? '' : email,
+            phone: phoneVal || displayIdentifier(firebaseUser),
+            position: String(d.position ?? 'Ажилтан'),
+            department: String(d.department ?? 'Үйл ажиллагаа'),
+            role: d.role === 'admin' ? 'admin' : 'employee',
+            baseSalary: Number(d.baseSalary ?? 2800000),
+            allowances: Number(d.allowances ?? 0),
+            remoteAllowed: Boolean(d.remoteAllowed),
+            leaveBalance: Number(d.leaveBalance ?? 15),
+            active: isUserActive,
+            shiftId: INITIAL_SHIFTS[0].id,
+          });
+          setLoginExternalError(null);
+          setProfileReady(true);
+        }
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+        } catch (wrapped) {
+          if (!cancelled) {
+            setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+            setProfileReady(true);
+          }
+        }
+      }
+    };
+
+    void loadUserProfile();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser, profileTrigger, locale]);
+
+  // 3. Real-time Firestore subscriptions (strictly gated on authReady && firebaseUser && profileReady)
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profileReady) return;
+    const uid = firebaseUser.uid;
+    const unsubs: (() => void)[] = [];
+
+    const onSubError = (err: unknown, path: string) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    };
+
+    const locQuery = isAdmin
+      ? query(collection(db, 'locations'), limit(100))
+      : query(collection(db, 'locations'), where('active', '==', true), limit(100));
+    unsubs.push(
+      onSnapshot(
+        locQuery,
+        (snap) => {
+          setLocations(
+            snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: docSnap.id,
+                name: String(d.name ?? ''),
+                address: String(d.address ?? ''),
+                lat: Number(d.lat ?? 47.9185),
+                lng: Number(d.lng ?? 106.9176),
+                radiusMeters: Number(d.radiusMeters ?? 100),
+              };
+            }),
+          );
+        },
+        (err) => onSubError(err, 'locations'),
+      ),
+    );
+
+    const attQuery = isAdmin
+      ? query(collection(db, 'attendance'), limit(200))
+      : query(collection(db, 'attendance'), where('userId', '==', uid), limit(200));
+    unsubs.push(
+      onSnapshot(
+        attQuery,
+        (snap) => {
+          setRemoteRecords(
+            snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              const rawSrc = String(d.source ?? 'web');
+              const source: AttendanceRecord['source'] =
+                rawSrc === 'offline_sync' ||
+                rawSrc === 'admin_manual' ||
+                rawSrc === 'request_correction'
+                  ? rawSrc
+                  : 'mobile';
+              return {
+                id: docSnap.id,
+                clientUuid: docSnap.id,
+                userId: String(d.userId ?? ''),
+                workDate: String(d.workDate ?? ubTodayDateStr()),
+                clockInUtc: String(d.clockInIso ?? new Date().toISOString()),
+                clockOutUtc: typeof d.clockOutIso === 'string' ? d.clockOutIso : null,
+                inLat: Number(d.inLat ?? 47.9185),
+                inLng: Number(d.inLng ?? 106.9176),
+                insideGeofence: Boolean(d.insideGeofence),
+                isRemote: Boolean(d.isRemote),
+                isMockLocation: Boolean(d.isMockLocation),
+                lateMinutes: Number(d.lateMinutes ?? 0),
+                earlyLeaveMinutes: Number(d.earlyLeaveMinutes ?? 0),
+                workedMinutes: Number(d.workedMinutes ?? 0),
+                overtimeMinutes: Number(d.overtimeMinutes ?? 0),
+                source,
+                notes: typeof d.notes === 'string' ? d.notes : undefined,
+                pendingSync: false,
+              };
+            }),
+          );
+        },
+        (err) => onSubError(err, 'attendance'),
+      ),
+    );
+
+    const reqQuery = isAdmin
+      ? query(collection(db, 'requests'), limit(200))
+      : query(collection(db, 'requests'), where('userId', '==', uid), limit(200));
+    unsubs.push(
+      onSnapshot(
+        reqQuery,
+        (snap) => {
+          setRequests(
+            snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: docSnap.id,
+                userId: String(d.userId ?? ''),
+                type: d.type as RequestType,
+                status: d.status as WorkRequest['status'],
+                startDate: String(d.startDate ?? ''),
+                endDate: String(d.endDate ?? ''),
+                reason: String(d.reason ?? ''),
+                approverComment:
+                  typeof d.approverComment === 'string' ? d.approverComment : undefined,
+                createdAt: tsToIso(d.createdAt),
+              };
+            }),
+          );
+        },
+        (err) => onSubError(err, 'requests'),
+      ),
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'announcements'), limit(50)),
+        (snap) => {
+          setAnnouncements(
+            snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: docSnap.id,
+                title: String(d.title ?? ''),
+                body: String(d.body ?? ''),
+                department: typeof d.department === 'string' ? d.department : null,
+                createdAt: tsToIso(d.createdAt),
+              };
+            }),
+          );
+        },
+        (err) => onSubError(err, 'announcements'),
+      ),
+    );
+
+    void (async () => {
+      try {
+        const sSnap = await getDoc(doc(db, 'settings', 'org'));
+        if (sSnap.exists()) {
+          const d = sSnap.data();
+          setSettings({
+            orgName: String(d.orgName ?? INITIAL_ORG_SETTINGS.orgName),
+            timezone: String(d.timezone ?? INITIAL_ORG_SETTINGS.timezone),
+            graceMinutes: Number(d.graceMinutes ?? INITIAL_ORG_SETTINGS.graceMinutes),
+            overtimeMultiplier: Number(d.overtimeMultiplier ?? INITIAL_ORG_SETTINGS.overtimeMultiplier),
+            selfieRequired: Boolean(d.selfieRequired),
+            geofenceStrict: d.geofenceStrict !== false,
+            lateDeductPerMin: Number(d.lateDeductPerMin ?? INITIAL_ORG_SETTINGS.lateDeductPerMin),
+            standardMonthlyHours: Number(d.standardMonthlyHours ?? INITIAL_ORG_SETTINGS.standardMonthlyHours),
+            socialInsuranceRate: Number(d.socialInsuranceRate ?? INITIAL_ORG_SETTINGS.socialInsuranceRate),
+            incomeTaxRate: Number(d.incomeTaxRate ?? INITIAL_ORG_SETTINGS.incomeTaxRate),
+            personalTaxCredit: Number(d.personalTaxCredit ?? INITIAL_ORG_SETTINGS.personalTaxCredit),
+          });
+        }
+      } catch (err) {
+        onSubError(err, 'settings/org');
+      }
+    })();
+
+    if (isAdmin) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(200)),
+          (snap) => {
+            setEmployees(
+              snap.docs.map((docSnap) => {
+                const d = docSnap.data();
+                return {
+                  id: docSnap.id,
+                  code: String(d.code ?? 'BGC-000'),
+                  fullName: String(d.displayName ?? 'Employee'),
+                  email: '',
+                  phone: '',
+                  position: String(d.position ?? 'Ажилтан'),
+                  department: String(d.department ?? 'Үйл ажиллагаа'),
+                  role: d.role === 'admin' ? 'admin' : 'employee',
+                  baseSalary: Number(d.baseSalary ?? 2800000),
+                  allowances: Number(d.allowances ?? 0),
+                  remoteAllowed: Boolean(d.remoteAllowed),
+                  leaveBalance: Number(d.leaveBalance ?? 15),
+                  active: d.active !== false,
+                  shiftId: INITIAL_SHIFTS[0].id,
+                };
+              }),
+            );
+          },
+          (err) => onSubError(err, 'users'),
+        ),
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'auditLogs'), limit(100)),
+          (snap) => {
+            const list = snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: docSnap.id,
+                actor: String(d.actorName ?? ''),
+                entity: String(d.entity ?? ''),
+                action: String(d.action ?? ''),
+                detail: String(d.detail ?? ''),
+                timestamp: tsToIso(d.createdAt),
+              };
+            });
+            list.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+            setAuditLogs(list);
+          },
+          (err) => onSubError(err, 'auditLogs'),
+        ),
+      );
+    }
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, firebaseUser, profileReady, isAdmin]);
+
+  // Hydrate admin-only employee phone numbers from isolated private/info subcollection
+  const employeeIdsKey = useMemo(
+    () => employees.map((e) => e.id).sort().join(','),
+    [employees],
+  );
+  useEffect(() => {
+    if (!isAdmin || !profileReady || !employeeIdsKey) return;
+    let cancelled = false;
+    const missing = employees
+      .map((e) => e.id)
+      .filter((id) => employeePhones[id] === undefined);
+    if (missing.length === 0) return;
+
+    void (async () => {
+      const updates: Record<string, string> = {};
+      await Promise.all(
+        missing.map(async (id) => {
+          try {
+            const snap = await getDoc(doc(db, 'users', id, 'private', 'info'));
+            updates[id] = snap.exists() ? String(snap.data().phone ?? '') : '';
+          } catch {
+            updates[id] = '';
+          }
+        }),
+      );
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setEmployeePhones((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, profileReady, employeeIdsKey]);
+
+  const records = useMemo<AttendanceRecord[]>(() => {
+    const queuedMapped: AttendanceRecord[] = offlineQueue.map((q) => ({
+      id: q.id,
+      clientUuid: q.id,
+      userId: q.userId,
+      workDate: q.workDate,
+      clockInUtc: q.clockInIso,
+      clockOutUtc: null,
+      inLat: q.inLat,
+      inLng: q.inLng,
+      insideGeofence: q.insideGeofence,
+      isRemote: q.isRemote,
+      isMockLocation: q.isMockLocation,
+      lateMinutes: 0,
+      earlyLeaveMinutes: 0,
+      workedMinutes: 0,
+      overtimeMinutes: 0,
+      source: 'offline_sync',
+      pendingSync: true,
+    }));
+    return [...queuedMapped, ...remoteRecords];
+  }, [offlineQueue, remoteRecords]);
+
+  const currentEmployee: Employee = useMemo(() => {
+    if (ownProfile) return ownProfile;
+    const fromList = firebaseUser ? employees.find((e) => e.id === firebaseUser.uid) : undefined;
+    if (fromList) return fromList;
+    return {
+      id: firebaseUser?.uid ?? 'me',
+      code: 'BGC-ME',
+      fullName: firebaseUser?.displayName || displayIdentifier(firebaseUser) || 'Employee',
+      email: '',
+      phone: displayIdentifier(firebaseUser),
+      position: isAdmin ? 'Системийн админ' : 'Ажилтан',
+      department: 'Үйл ажиллагаа',
+      role: isAdmin ? 'admin' : 'employee',
+      baseSalary: 2800000,
+      allowances: 200000,
+      remoteAllowed: isAdmin,
+      leaveBalance: 15,
+      active: true,
+      shiftId: INITIAL_SHIFTS[0].id,
+    };
+  }, [ownProfile, employees, firebaseUser, isAdmin]);
+
+  const employeeDirectory = useMemo<Employee[]>(() => {
+    const list = employees.length > 0 ? employees : [currentEmployee];
+    return list.map((e) => ({
+      ...e,
+      phone: employeePhones[e.id] || e.phone || '',
+    }));
+  }, [employees, currentEmployee, employeePhones]);
 
   const t = COPY[locale];
-  const currentEmployee = employees.find((e) => e.id === 'emp-2') ?? employees[0];
-  const currentAdmin = employees.find((e) => e.role === 'admin') ?? employees[0];
   const activeShift = INITIAL_SHIFTS[0];
 
-  const switchRole = (next: UserRole) => {
-    setRole(next);
-    setView(next === 'admin' ? 'admin' : 'clock');
+  const writeAuditLog = async (entity: string, action: string, detail: string) => {
+    if (!isAdmin || !firebaseUser) return;
+    const id = `aud-${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'auditLogs', id), {
+        actorId: firebaseUser.uid,
+        actorName: currentEmployee.fullName.slice(0, 100),
+        entity: entity.slice(0, 60),
+        action: action.slice(0, 40),
+        detail: detail.slice(0, 500),
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `auditLogs/${id}`);
+    }
   };
 
-  const handleClockIn = (params: {
+  const syncOfflineQueue = async () => {
+    if (!firebaseUser || offlineQueue.length === 0) return;
+    const remaining: PendingOfflineClockIn[] = [];
+    for (const item of offlineQueue) {
+      try {
+        const payload: Record<string, unknown> = {
+          userId: item.userId,
+          employeeName: item.employeeName.slice(0, 100),
+          workDate: item.workDate,
+          clockInIso: item.clockInIso,
+          inLat: item.inLat,
+          inLng: item.inLng,
+          distanceMeters: item.distanceMeters,
+          insideGeofence: item.insideGeofence,
+          isRemote: item.isRemote,
+          isMockLocation: item.isMockLocation,
+          lateMinutes: 0,
+          earlyLeaveMinutes: 0,
+          workedMinutes: 0,
+          overtimeMinutes: 0,
+          source: 'offline_sync',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (item.locationId) payload.locationId = item.locationId.slice(0, 128);
+        if (item.locationName) payload.locationName = item.locationName.slice(0, 120);
+        await setDoc(doc(db, 'attendance', item.id), payload);
+      } catch {
+        remaining.push(item);
+      }
+    }
+    setOfflineQueue(remaining);
+  };
+
+  const handleClockIn = async (params: {
     lat: number;
     lng: number;
     insideGeofence: boolean;
     isRemote: boolean;
     isMockLocation: boolean;
     distanceMeters: number;
+    locationId?: string;
+    locationName?: string;
   }) => {
-    if (settings.geofenceStrict && !params.insideGeofence && !currentEmployee.remoteAllowed) {
-      return { ok: false, message: `${t.outsideBlocked} (${Math.round(params.distanceMeters)}m)` };
+    if (!firebaseUser) return { ok: false, message: 'Sign in required.' };
+    if (locations.length === 0 && !currentEmployee.remoteAllowed && settings.geofenceStrict) {
+      return {
+        ok: false,
+        message:
+          locale === 'mn'
+            ? 'Админ эхлээд газрын зураг дээр ажлын байршил нэмэх шаардлагатай.'
+            : 'An admin must add at least one job location on the map first.',
+      };
     }
+    if (settings.geofenceStrict && !params.insideGeofence && !currentEmployee.remoteAllowed) {
+      return {
+        ok: false,
+        message: `${t.outsideBlocked} (${Math.round(params.distanceMeters)}m)`,
+      };
+    }
+
+    const id = `att-${Date.now()}`;
     const nowUtc = new Date().toISOString();
-    const rec: AttendanceRecord = {
-      id: `att-${Date.now()}`,
-      clientUuid: crypto.randomUUID(),
-      userId: currentEmployee.id,
-      workDate: '2026-12-21',
-      clockInUtc: nowUtc,
-      clockOutUtc: null,
+    const workDate = ubTodayDateStr();
+
+    if (isOffline) {
+      setOfflineQueue((prev) => [
+        {
+          id,
+          userId: firebaseUser.uid,
+          employeeName: currentEmployee.fullName,
+          workDate,
+          clockInIso: nowUtc,
+          inLat: params.lat,
+          inLng: params.lng,
+          distanceMeters: Math.max(0, Math.round(params.distanceMeters)),
+          locationId: params.locationId,
+          locationName: params.locationName,
+          insideGeofence: params.insideGeofence,
+          isRemote: params.isRemote,
+          isMockLocation: params.isMockLocation,
+        },
+        ...prev,
+      ]);
+      return { ok: true, message: t.offlineSaved };
+    }
+
+    const payload: Record<string, unknown> = {
+      userId: firebaseUser.uid,
+      employeeName: currentEmployee.fullName.slice(0, 100),
+      workDate,
+      clockInIso: nowUtc,
       inLat: params.lat,
       inLng: params.lng,
+      distanceMeters: Math.max(0, Math.round(params.distanceMeters)),
       insideGeofence: params.insideGeofence,
       isRemote: params.isRemote,
       isMockLocation: params.isMockLocation,
@@ -125,147 +703,480 @@ export default function App() {
       earlyLeaveMinutes: 0,
       workedMinutes: 0,
       overtimeMinutes: 0,
-      source: isOffline ? 'offline_sync' : 'mobile',
-      pendingSync: isOffline,
+      source: 'web',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     };
-    setRecords((prev) => [rec, ...prev]);
+    if (params.locationId) payload.locationId = params.locationId.slice(0, 128);
+    if (params.locationName) payload.locationName = params.locationName.slice(0, 120);
+
+    try {
+      await setDoc(doc(db, 'attendance', id), payload);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `attendance/${id}`);
+      } catch (wrapped) {
+        return { ok: false, message: wrapped instanceof Error ? wrapped.message : String(wrapped) };
+      }
+    }
 
     if (params.isMockLocation) return { ok: true, message: t.mockWarning };
-    if (isOffline) return { ok: true, message: t.offlineSaved };
     if (params.isRemote) return { ok: true, message: t.remoteRecorded };
     return { ok: true, message: t.insideGeofence };
   };
 
-  const handleClockOut = (recordId: string) => {
+  const handleClockOut = async (recordId: string) => {
+    const target = records.find((r) => r.id === recordId);
+    if (!target) return { ok: false, message: 'Attendance record not found.' };
+    if (target.pendingSync) {
+      return {
+        ok: false,
+        message:
+          locale === 'mn'
+            ? 'Эхлээд онлайн горимд шилжиж синк хийнэ үү.'
+            : 'Switch online and sync pending clock-in before clocking out.',
+      };
+    }
     const nowUtc = new Date().toISOString();
-    setRecords((prev) =>
-      prev.map((r) => {
-        if (r.id !== recordId) return r;
-        const mins = Math.max(
-          1,
-          Math.round((new Date(nowUtc).getTime() - new Date(r.clockInUtc).getTime()) / 60000),
-        );
-        return {
-          ...r,
-          clockOutUtc: nowUtc,
-          workedMinutes: mins,
-          pendingSync: isOffline ? true : r.pendingSync,
-        };
-      }),
+    const mins = Math.max(
+      1,
+      Math.min(1440, Math.round((new Date(nowUtc).getTime() - new Date(target.clockInUtc).getTime()) / 60000)),
     );
+    try {
+      await updateDoc(doc(db, 'attendance', recordId), {
+        clockOutIso: nowUtc,
+        workedMinutes: mins,
+        earlyLeaveMinutes: 0,
+        overtimeMinutes: Math.max(0, mins - 480),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `attendance/${recordId}`);
+      } catch (wrapped) {
+        return { ok: false, message: wrapped instanceof Error ? wrapped.message : String(wrapped) };
+      }
+    }
     return {
       ok: true,
-      message: isOffline
-        ? t.offlineSaved
-        : locale === 'mn'
-        ? 'Ажлын цаг амжилттай хаагдлаа.'
-        : 'Clocked out successfully.',
+      message:
+        locale === 'mn' ? 'Ажлын цаг амжилттай хаагдлаа.' : 'Clocked out successfully.',
     };
-  };
-
-  const handleSyncNow = () => {
-    setRecords((prev) => prev.map((r) => ({ ...r, pendingSync: false })));
   };
 
   const handleToggleOffline = () => {
     setIsOffline((prev) => {
       const next = !prev;
       if (!next) {
-        // Auto-sync when returning online
-        setRecords((recs) => recs.map((r) => ({ ...r, pendingSync: false })));
+        void syncOfflineQueue();
       }
       return next;
     });
   };
 
-  const handleSubmitRequest = (req: {
+  const handleSubmitRequest = async (req: {
     type: RequestType;
     startDate: string;
     endDate: string;
     reason: string;
   }) => {
-    setRequests((prev) => [
-      {
-        id: `req-${Date.now()}`,
-        userId: currentEmployee.id,
+    if (!firebaseUser) return;
+    const id = `req-${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'requests', id), {
+        userId: firebaseUser.uid,
+        employeeName: currentEmployee.fullName.slice(0, 100),
         type: req.type,
         status: 'pending',
         startDate: req.startDate,
         endDate: req.endDate,
-        reason: req.reason,
-        createdAt: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
+        reason: req.reason.slice(0, 500),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `requests/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
   };
 
-  const handleDecideRequest = (
+  const handleCancelRequest = async (id: string) => {
+    try {
+      await updateDoc(doc(db, 'requests', id), {
+        status: 'cancelled',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `requests/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handleDecideRequest = async (
     id: string,
     status: 'approved' | 'rejected',
     comment: string,
   ) => {
+    if (!isAdmin || !firebaseUser) return;
     const target = requests.find((r) => r.id === id);
-    setRequests((prev) =>
-      prev.map((r) => (r.id === id ? { ...r, status, approverComment: comment } : r)),
-    );
-    if (status === 'approved' && target) {
-      if (target.type === 'forgot_clock') {
-        const newRec: AttendanceRecord = {
-          id: `att-corr-${Date.now()}`,
-          clientUuid: crypto.randomUUID(),
-          userId: target.userId,
-          workDate: target.startDate,
-          clockInUtc: `${target.startDate}T01:00:00Z`,
-          clockOutUtc: `${target.startDate}T10:00:00Z`,
-          inLat: 47.9185,
-          inLng: 106.9176,
-          insideGeofence: true,
-          isRemote: false,
-          isMockLocation: false,
-          lateMinutes: 0,
-          earlyLeaveMinutes: 0,
-          workedMinutes: 480,
-          overtimeMinutes: 0,
-          source: 'request_correction',
-          notes: target.reason,
-        };
-        setRecords((prev) => [newRec, ...prev]);
-      } else if (target.type === 'leave_annual') {
-        setEmployees((prev) =>
-          prev.map((e) =>
-            e.id === target.userId
-              ? { ...e, leaveBalance: Math.max(0, e.leaveBalance - 1) }
-              : e,
-          ),
-        );
+    try {
+      await updateDoc(doc(db, 'requests', id), {
+        status,
+        approverComment: comment.slice(0, 300),
+        updatedAt: serverTimestamp(),
+      });
+      if (status === 'approved' && target) {
+        if (target.type === 'forgot_clock') {
+          const emp = employeeDirectory.find((e) => e.id === target.userId);
+          const attId = `att-corr-${Date.now()}`;
+          const baseLoc = locations[0];
+          await setDoc(doc(db, 'attendance', attId), {
+            userId: target.userId,
+            employeeName: (emp?.fullName ?? 'Employee').slice(0, 100),
+            workDate: target.startDate,
+            clockInIso: `${target.startDate}T01:00:00Z`,
+            clockOutIso: `${target.startDate}T10:00:00Z`,
+            inLat: baseLoc?.lat ?? 47.9185,
+            inLng: baseLoc?.lng ?? 106.9176,
+            distanceMeters: 0,
+            insideGeofence: true,
+            isRemote: false,
+            isMockLocation: false,
+            lateMinutes: 0,
+            earlyLeaveMinutes: 0,
+            workedMinutes: 480,
+            overtimeMinutes: 0,
+            source: 'request_correction',
+            notes: target.reason.slice(0, 400),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (target.type === 'leave_annual') {
+          const empSnap = await getDoc(doc(db, 'users', target.userId));
+          if (empSnap.exists()) {
+            const curBal = Number(empSnap.data().leaveBalance ?? 15);
+            await updateDoc(doc(db, 'users', target.userId), {
+              leaveBalance: Math.max(0, curBal - 1),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await writeAuditLog('requests', status, `${target.type} (${target.startDate}) -> ${status}`);
       }
-      setAuditLogs((prev) => [
-        {
-          id: `aud-${Date.now()}`,
-          actor: currentAdmin.fullName,
-          entity: 'requests',
-          action: status,
-          detail: `${target.type} (${target.startDate}) → ${status}`,
-          timestamp: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `requests/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
     }
   };
 
   const handleBulkApprove = () => {
     requests
       .filter((r) => r.status === 'pending')
-      .forEach((r) =>
-        handleDecideRequest(r.id, 'approved', locale === 'mn' ? 'Бөөнөөр зөвшөөрсөн' : 'Bulk approved'),
+      .forEach((r) => {
+        void handleDecideRequest(
+          r.id,
+          'approved',
+          locale === 'mn' ? 'Бөөнөөр зөвшөөрсөн' : 'Bulk approved',
+        );
+      });
+  };
+
+  const handleAddLocation = async (loc: {
+    name: string;
+    address: string;
+    lat: number;
+    lng: number;
+    radiusMeters: number;
+  }) => {
+    if (!isAdmin || !firebaseUser) return;
+    const id = `loc-${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'locations', id), {
+        name: loc.name.slice(0, 120),
+        address: loc.address.slice(0, 240),
+        lat: loc.lat,
+        lng: loc.lng,
+        radiusMeters: Math.max(20, Math.min(5000, Math.round(loc.radiusMeters))),
+        active: true,
+        createdBy: firebaseUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await writeAuditLog('locations', 'create', `${loc.name} (${loc.radiusMeters}m)`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `locations/${id}`);
+    }
+  };
+
+  const handleDeleteLocation = async (id: string) => {
+    if (!isAdmin || !firebaseUser) return;
+    try {
+      await deleteDoc(doc(db, 'locations', id));
+      await writeAuditLog('locations', 'delete', `Removed location ${id}`);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.DELETE, `locations/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handleSeedDefaultLocations = async () => {
+    if (!isAdmin || !firebaseUser) return;
+    for (const loc of INITIAL_LOCATIONS) {
+      await handleAddLocation({
+        name: loc.name,
+        address: loc.address,
+        lat: loc.lat,
+        lng: loc.lng,
+        radiusMeters: 100,
+      });
+    }
+  };
+
+  const handleAddEmployee = async (
+    emp: Omit<Employee, 'id'> & { initialPassword: string },
+  ): Promise<{ ok: boolean; message?: string; phone?: string }> => {
+    if (!isAdmin) return { ok: false, message: 'Admin access required.' };
+    const formattedPhone = formatPhoneDisplay(emp.phone);
+    let newUid = '';
+
+    try {
+      const secondaryAuth = getSecondaryAuth();
+      const cred = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        phoneToAuthEmail(emp.phone),
+        emp.initialPassword,
       );
+      newUid = cred.user.uid;
+      await signOut(secondaryAuth);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'auth/operation-not-allowed') {
+        return {
+          ok: false,
+          message:
+            locale === 'mn'
+              ? 'Firebase Console -> Authentication -> Sign-in method хэсэгт "Email/Password" идэвхжүүлнэ үү.'
+              : 'Enable "Email/Password" in Firebase Console -> Authentication -> Sign-in method first.',
+        };
+      }
+      if (code === 'auth/email-already-in-use') {
+        return {
+          ok: false,
+          message:
+            locale === 'mn'
+              ? 'Энэ утасны дугаар аль хэдийн бүртгэгдсэн байна.'
+              : 'This phone number already has a login account.',
+        };
+      }
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+
+    try {
+      await setDoc(doc(db, 'users', newUid), {
+        uid: newUid,
+        displayName: emp.fullName.slice(0, 100),
+        code: emp.code.slice(0, 32),
+        role: emp.role === 'admin' ? 'admin' : 'employee',
+        department: emp.department.slice(0, 80),
+        position: emp.position.slice(0, 80),
+        baseSalary: emp.baseSalary,
+        allowances: emp.allowances,
+        remoteAllowed: emp.remoteAllowed,
+        leaveBalance: emp.leaveBalance,
+        active: emp.active,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'users', newUid, 'private', 'info'), {
+        ownerId: newUid,
+        email: '',
+        phone: formattedPhone.slice(0, 40),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setEmployeePhones((prev) => ({ ...prev, [newUid]: formattedPhone }));
+      await writeAuditLog('users', 'create', `Created employee login ${emp.fullName} (${formattedPhone})`);
+      return { ok: true, phone: formattedPhone };
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `users/${newUid}`);
+      } catch (wrapped) {
+        return { ok: false, message: wrapped instanceof Error ? wrapped.message : String(wrapped) };
+      }
+    }
+  };
+
+  const handleToggleRemote = async (empId: string) => {
+    if (!isAdmin) return;
+    const target = employeeDirectory.find((e) => e.id === empId);
+    if (!target) return;
+    try {
+      await updateDoc(doc(db, 'users', empId), {
+        remoteAllowed: !target.remoteAllowed,
+        updatedAt: serverTimestamp(),
+      });
+      await writeAuditLog(
+        'users',
+        'update',
+        `${target.fullName}: remoteAllowed -> ${!target.remoteAllowed}`,
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${empId}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handlePostAnnouncement = async (title: string, body: string) => {
+    if (!isAdmin || !firebaseUser) return;
+    const id = `ann-${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'announcements', id), {
+        title: title.slice(0, 120),
+        body: body.slice(0, 1000),
+        authorId: firebaseUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `announcements/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handleUpdateSettings = async (next: OrgSettings) => {
+    setSettings(next);
+    if (!isAdmin) return;
+    try {
+      await setDoc(doc(db, 'settings', 'org'), {
+        orgName: next.orgName.slice(0, 120),
+        timezone: next.timezone.slice(0, 64),
+        graceMinutes: Math.max(0, Math.min(180, next.graceMinutes)),
+        overtimeMultiplier: Math.max(1, Math.min(5, next.overtimeMultiplier)),
+        selfieRequired: next.selfieRequired,
+        geofenceStrict: next.geofenceStrict,
+        lateDeductPerMin: Math.max(0, Math.min(100000, next.lateDeductPerMin)),
+        standardMonthlyHours: Math.max(1, Math.min(300, next.standardMonthlyHours)),
+        socialInsuranceRate: Math.max(0, Math.min(0.5, next.socialInsuranceRate)),
+        incomeTaxRate: Math.max(0, Math.min(0.5, next.incomeTaxRate)),
+        personalTaxCredit: Math.max(0, Math.min(1000000, next.personalTaxCredit)),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'settings/org');
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handleManualAddRecord = async (userId: string, workDate: string, note: string) => {
+    if (!isAdmin || !firebaseUser) return;
+    const emp = employeeDirectory.find((e) => e.id === userId);
+    const id = `att-man-${Date.now()}`;
+    const baseLoc = locations[0];
+    try {
+      await setDoc(doc(db, 'attendance', id), {
+        userId,
+        employeeName: (emp?.fullName ?? userId).slice(0, 100),
+        workDate,
+        clockInIso: `${workDate}T01:00:00Z`,
+        clockOutIso: `${workDate}T10:00:00Z`,
+        inLat: baseLoc?.lat ?? 47.9185,
+        inLng: baseLoc?.lng ?? 106.9176,
+        distanceMeters: 0,
+        insideGeofence: true,
+        isRemote: false,
+        isMockLocation: false,
+        lateMinutes: 0,
+        earlyLeaveMinutes: 0,
+        workedMinutes: 480,
+        overtimeMinutes: 0,
+        source: 'admin_manual',
+        notes: note.slice(0, 400),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await writeAuditLog('attendance', 'insert', `${emp?.fullName ?? userId} (${workDate}): ${note}`);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `attendance/${id}`);
+      } catch (wrapped) {
+        setDbBanner(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    }
+  };
+
+  const handleChangeOwnPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser) return;
+    setPassFeedback(null);
+    if (newPassword.length < 6) {
+      setPassFeedback({
+        text: locale === 'mn' ? 'Нууц үг дор хаяж 6 тэмдэгт байх ёстой.' : 'Password must be at least 6 characters.',
+        error: true,
+      });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPassFeedback({
+        text: locale === 'mn' ? 'Нууц үг таарахгүй байна.' : 'Passwords do not match.',
+        error: true,
+      });
+      return;
+    }
+    setPassBusy(true);
+    try {
+      await updatePassword(firebaseUser, newPassword);
+      setNewPassword('');
+      setConfirmPassword('');
+      setPassFeedback({
+        text: locale === 'mn' ? 'Нууц үг амжилттай солигдлоо.' : 'Password updated successfully.',
+        error: false,
+      });
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      setPassFeedback({
+        text:
+          code === 'auth/requires-recent-login'
+            ? locale === 'mn'
+              ? 'Гарч дахин нэвтэрсний дараа нууц үгээ солино уу.'
+              : 'Please sign out and sign in again before changing your password.'
+            : err instanceof Error
+            ? err.message
+            : 'Could not update password.',
+        error: true,
+      });
+    } finally {
+      setPassBusy(false);
+    }
   };
 
   const handleQuickExportCsv = () => {
     downloadCsv('bgc_time_attendance.csv', [
       ['Date', 'Code', 'Employee', 'Department', 'Clock In', 'Clock Out', 'Worked Hours', 'Late Mins', 'Remote', 'Source'],
       ...records.map((r) => {
-        const emp = employees.find((e) => e.id === r.userId);
+        const emp = employeeDirectory.find((e) => e.id === r.userId);
         return [
           r.workDate,
           emp?.code ?? '',
@@ -282,13 +1193,45 @@ export default function App() {
     ]);
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+        {locale === 'mn' ? 'Ачаалж байна...' : 'Loading BGC Time...'}
+      </div>
+    );
+  }
+
+  if (!firebaseUser || bootstrapInProgressRef.current) {
+    return (
+      <LoginGate
+        locale={locale}
+        dark={dark}
+        externalError={loginExternalError}
+        onClearExternalError={() => setLoginExternalError(null)}
+        onToggleLocale={setLocale}
+        onToggleDark={() => setDark((d) => !d)}
+        onBootstrapStart={() => {
+          bootstrapInProgressRef.current = true;
+        }}
+        onBootstrapComplete={(ok) => {
+          bootstrapInProgressRef.current = false;
+          if (ok) {
+            setProfileTrigger((n) => n + 1);
+          }
+        }}
+      />
+    );
+  }
+
   const navLinks: { id: MainView; label: string }[] = [
     { id: 'clock', label: t.navClock },
     { id: 'history', label: t.navHistory },
     { id: 'requests', label: t.navRequests },
     { id: 'payroll', label: t.navPayroll },
-    { id: 'admin', label: t.navAdmin },
+    ...(isAdmin ? [{ id: 'admin' as const, label: t.navAdmin }] : []),
   ];
+
+  const activeView: MainView = view === 'admin' && !isAdmin ? 'clock' : view;
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -296,7 +1239,7 @@ export default function App() {
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 no-print">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <button
-            onClick={() => setView('clock')}
+            onClick={() => setView(isAdmin ? 'admin' : 'clock')}
             className="text-xl font-bold tracking-tight text-blue-600 dark:text-blue-400 whitespace-nowrap shrink-0"
           >
             {t.brand}
@@ -306,12 +1249,9 @@ export default function App() {
             {navLinks.map((link) => (
               <button
                 key={link.id}
-                onClick={() => {
-                  setView(link.id);
-                  setRole(link.id === 'admin' ? 'admin' : 'employee');
-                }}
+                onClick={() => setView(link.id)}
                 className={`whitespace-nowrap shrink-0 transition-colors border-b-2 py-5 -mb-[1px] ${
-                  view === link.id
+                  activeView === link.id
                     ? 'border-blue-600 text-slate-900 dark:text-white'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
@@ -331,43 +1271,18 @@ export default function App() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 pb-24 md:pb-12">
-        {/* Workspace Toolbar (Role, Language, Theme) */}
+        {/* Workspace Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-4 no-print">
           <div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               {settings.orgName}
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {locale === 'mn'
-                ? 'Цаг бүртгэл, байршлын хяналт, хүсэлт ба цалингийн тайлан'
-                : 'Time attendance, geofence verification, requests, and payroll reporting'}
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
+              {currentEmployee.fullName} · {displayIdentifier(firebaseUser, ownProfile?.phone)}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
-              <button
-                onClick={() => switchRole('employee')}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  role === 'employee'
-                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                {t.roleEmployee}
-              </button>
-              <button
-                onClick={() => switchRole('admin')}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  role === 'admin'
-                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                {t.roleAdmin}
-              </button>
-            </div>
-
             <div className="flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
               {(['mn', 'en'] as const).map((code) => (
                 <button
@@ -385,147 +1300,203 @@ export default function App() {
             </div>
 
             <button
+              onClick={() => {
+                setPassFeedback(null);
+                setShowPassModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {locale === 'mn' ? 'Нууц үг' : 'Password'}
+            </button>
+
+            <button
               onClick={() => setDark((d) => !d)}
               aria-label={dark ? t.light : t.dark}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
             >
               {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
+
+            <button
+              onClick={() => void signOut(auth)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              {locale === 'mn' ? 'Гарах' : 'Sign out'}
+            </button>
           </div>
         </div>
 
-        {/* Active View */}
-        {view === 'clock' && (
-          <ClockView
-            locale={locale}
-            employee={currentEmployee}
-            shift={activeShift}
-            locations={INITIAL_LOCATIONS}
-            settings={settings}
-            records={records}
-            isOffline={isOffline}
-            onToggleOffline={handleToggleOffline}
-            onSyncNow={handleSyncNow}
-            onClockIn={handleClockIn}
-            onClockOut={handleClockOut}
-          />
+        {dbBanner && (
+          <div className="px-4 py-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 break-words flex items-center justify-between gap-3">
+            <span>{dbBanner}</span>
+            <button
+              onClick={() => setDbBanner(null)}
+              className="underline shrink-0 font-medium"
+            >
+              {locale === 'mn' ? 'Хаах' : 'Dismiss'}
+            </button>
+          </div>
         )}
 
-        {view === 'history' && (
-          <HistoryView locale={locale} employee={currentEmployee} records={records} />
-        )}
+        {!profileReady ? (
+          <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+            {locale === 'mn' ? 'Мэдээлэл ачаалж байна...' : 'Loading your workspace...'}
+          </div>
+        ) : (
+          <>
+            {activeView === 'clock' && (
+              <ClockView
+                locale={locale}
+                employee={currentEmployee}
+                shift={activeShift}
+                locations={locations}
+                settings={settings}
+                records={records}
+                isOffline={isOffline}
+                onToggleOffline={handleToggleOffline}
+                onSyncNow={() => void syncOfflineQueue()}
+                onClockIn={handleClockIn}
+                onClockOut={handleClockOut}
+              />
+            )}
 
-        {view === 'requests' && (
-          <RequestsView
-            locale={locale}
-            employee={currentEmployee}
-            requests={requests}
-            announcements={announcements}
-            onSubmitRequest={handleSubmitRequest}
-            onCancelRequest={(id) =>
-              setRequests((prev) =>
-                prev.map((r) => (r.id === id ? { ...r, status: 'cancelled' } : r)),
-              )
-            }
-          />
-        )}
+            {activeView === 'history' && (
+              <HistoryView locale={locale} employee={currentEmployee} records={records} />
+            )}
 
-        {view === 'payroll' && (
-          <EmployeePayrollView
-            locale={locale}
-            employee={currentEmployee}
-            records={records}
-            settings={settings}
-          />
-        )}
+            {activeView === 'requests' && (
+              <RequestsView
+                locale={locale}
+                employee={currentEmployee}
+                requests={requests}
+                announcements={announcements}
+                onSubmitRequest={(r) => void handleSubmitRequest(r)}
+                onCancelRequest={(id) => void handleCancelRequest(id)}
+              />
+            )}
 
-        {view === 'admin' && (
-          <AdminDashboard
-            locale={locale}
-            employees={employees}
-            records={records}
-            requests={requests}
-            locations={INITIAL_LOCATIONS}
-            shifts={INITIAL_SHIFTS}
-            announcements={announcements}
-            auditLogs={auditLogs}
-            settings={settings}
-            onAddEmployee={(emp) =>
-              setEmployees((prev) => [...prev, { ...emp, id: `emp-${Date.now()}` }])
-            }
-            onToggleRemote={(empId) =>
-              setEmployees((prev) =>
-                prev.map((e) =>
-                  e.id === empId ? { ...e, remoteAllowed: !e.remoteAllowed } : e,
-                ),
-              )
-            }
-            onDecideRequest={handleDecideRequest}
-            onBulkApprove={handleBulkApprove}
-            onPostAnnouncement={(title, body) =>
-              setAnnouncements((prev) => [
-                {
-                  id: `ann-${Date.now()}`,
-                  title,
-                  body,
-                  department: null,
-                  createdAt: new Date().toISOString(),
-                },
-                ...prev,
-              ])
-            }
-            onUpdateSettings={setSettings}
-            onManualAddRecord={(userId, workDate, note) => {
-              const emp = employees.find((e) => e.id === userId);
-              setRecords((prev) => [
-                {
-                  id: `att-man-${Date.now()}`,
-                  clientUuid: crypto.randomUUID(),
-                  userId,
-                  workDate,
-                  clockInUtc: `${workDate}T01:00:00Z`,
-                  clockOutUtc: `${workDate}T10:00:00Z`,
-                  inLat: 47.9185,
-                  inLng: 106.9176,
-                  insideGeofence: true,
-                  isRemote: false,
-                  isMockLocation: false,
-                  lateMinutes: 0,
-                  earlyLeaveMinutes: 0,
-                  workedMinutes: 480,
-                  overtimeMinutes: 0,
-                  source: 'admin_manual',
-                  notes: note,
-                },
-                ...prev,
-              ]);
-              setAuditLogs((prev) => [
-                {
-                  id: `aud-${Date.now()}`,
-                  actor: currentAdmin.fullName,
-                  entity: 'attendance_records',
-                  action: 'insert',
-                  detail: `${emp?.fullName ?? userId} (${workDate}): ${note}`,
-                  timestamp: new Date().toISOString(),
-                },
-                ...prev,
-              ]);
-            }}
-          />
+            {activeView === 'payroll' && (
+              <EmployeePayrollView
+                locale={locale}
+                employee={currentEmployee}
+                records={records}
+                settings={settings}
+              />
+            )}
+
+            {activeView === 'admin' && isAdmin && (
+              <AdminDashboard
+                locale={locale}
+                employees={employeeDirectory}
+                records={records}
+                requests={requests}
+                locations={locations}
+                shifts={INITIAL_SHIFTS}
+                announcements={announcements}
+                auditLogs={auditLogs}
+                settings={settings}
+                onAddEmployee={handleAddEmployee}
+                onToggleRemote={(empId) => void handleToggleRemote(empId)}
+                onDecideRequest={(id, status, comment) =>
+                  void handleDecideRequest(id, status, comment)
+                }
+                onBulkApprove={handleBulkApprove}
+                onPostAnnouncement={(title, body) => void handlePostAnnouncement(title, body)}
+                onUpdateSettings={(next) => void handleUpdateSettings(next)}
+                onManualAddRecord={(userId, workDate, note) =>
+                  void handleManualAddRecord(userId, workDate, note)
+                }
+                onAddLocation={handleAddLocation}
+                onDeleteLocation={handleDeleteLocation}
+                onSeedDefaultLocations={handleSeedDefaultLocations}
+              />
+            )}
+          </>
         )}
       </main>
 
+      {/* Change Password Modal */}
+      {showPassModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                {locale === 'mn' ? 'Нууц үг солих' : 'Change password'}
+              </h2>
+              <button
+                onClick={() => setShowPassModal(false)}
+                aria-label="Close"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {passFeedback && (
+              <div
+                className={`px-3 py-2 rounded-xl text-xs border ${
+                  passFeedback.error
+                    ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-200'
+                }`}
+              >
+                {passFeedback.text}
+              </div>
+            )}
+            <form onSubmit={handleChangeOwnPassword} className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">
+                  {locale === 'mn' ? 'Шинэ нууц үг' : 'New password'}
+                </label>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  required
+                  minLength={6}
+                  className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">
+                  {locale === 'mn' ? 'Нууц үг давтах' : 'Confirm password'}
+                </label>
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  required
+                  minLength={6}
+                  className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={passBusy}
+                className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold"
+              >
+                {passBusy
+                  ? locale === 'mn' ? 'Хадгалж байна...' : 'Updating...'
+                  : locale === 'mn' ? 'Хадгалах' : 'Update password'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Bottom Tab Bar */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 h-16 no-print">
+      <nav
+        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid ${
+          isAdmin ? 'grid-cols-5' : 'grid-cols-4'
+        } h-16 no-print`}
+      >
         {navLinks.map((link) => (
           <button
             key={link.id}
-            onClick={() => {
-              setView(link.id);
-              setRole(link.id === 'admin' ? 'admin' : 'employee');
-            }}
+            onClick={() => setView(link.id)}
             className={`flex items-center justify-center text-[11px] font-semibold transition-colors ${
-              view === link.id
+              activeView === link.id
                 ? 'text-blue-600 dark:text-blue-400'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
