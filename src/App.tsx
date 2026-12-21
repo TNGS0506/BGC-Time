@@ -22,7 +22,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { KeyRound, LogOut, Menu, Moon, Sun, UserCircle2, X } from 'lucide-react';
+import { Bell, BellOff, KeyRound, LogOut, Menu, Moon, Sun, UserCircle2, X } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ClockView, HistoryView } from './components/ClockAndHistory';
 import { LoginGate } from './components/LoginGate';
@@ -56,6 +56,19 @@ import {
   phoneToAuthEmail,
 } from './lib/firebase';
 import { SalaryImportRow } from './lib/payrollExcel';
+import {
+  BrowserNotifPermission,
+  buildShiftReminderCopy,
+  getBrowserNotificationPermission,
+  getDueShiftReminder,
+  loadNotificationsEnabled,
+  markReminderFired,
+  registerNotificationServiceWorker,
+  requestBrowserNotificationPermission,
+  saveNotificationsEnabled,
+  shiftTimeOffsetLabel,
+  showBrowserNotification,
+} from './lib/shiftNotifications';
 
 type MainView = 'clock' | 'history' | 'requests' | 'payroll' | 'admin';
 
@@ -145,8 +158,16 @@ export default function App() {
 
   const [showPassModal, setShowPassModal] = useState(false);
   const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showNotifModal, setShowNotifModal] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [idleWarningSec, setIdleWarningSec] = useState<number | null>(null);
+  const [notifPermission, setNotifPermission] = useState<BrowserNotifPermission>(
+    getBrowserNotificationPermission,
+  );
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(loadNotificationsEnabled);
+  const [notifBanner, setNotifBanner] = useState<{ title: string; body: string } | null>(null);
+  const [notifFeedback, setNotifFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const [notifBusy, setNotifBusy] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const localeRef = useRef<Locale>(locale);
   const lastActivityRef = useRef<number>(Date.now());
@@ -950,6 +971,137 @@ export default function App() {
 
   const t = COPY[locale];
   const activeShift = INITIAL_SHIFTS[0];
+
+  const clockedInTodayRef = useRef(false);
+  useEffect(() => {
+    const today = ubTodayDateStr();
+    clockedInTodayRef.current = records.some(
+      (r) => r.userId === currentEmployee.id && r.workDate === today,
+    );
+  }, [records, currentEmployee.id]);
+
+  // Register service worker & schedule 5-min before / 5-min after work-start browser notifications
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profileReady) return;
+    if (getBrowserNotificationPermission() === 'granted') {
+      void registerNotificationServiceWorker();
+    }
+    if (!notifEnabled) return;
+
+    const uid = firebaseUser.uid;
+    const shiftStart = activeShift.startTime;
+
+    const checkReminders = () => {
+      const today = ubTodayDateStr();
+      const due = getDueShiftReminder({
+        nowMs: Date.now(),
+        userId: uid,
+        workDate: today,
+        shiftStart,
+        alreadyClockedIn: clockedInTodayRef.current,
+      });
+      if (!due) return;
+
+      markReminderFired(uid, today, shiftStart, due);
+      const copy = buildShiftReminderCopy(due, shiftStart, localeRef.current);
+      setNotifBanner(copy);
+      void showBrowserNotification(
+        copy.title,
+        copy.body,
+        `bgc-time-${today}-${due}`,
+      );
+    };
+
+    checkReminders();
+    const timerId = window.setInterval(checkReminders, 15 * 1000);
+    const onFocus = () => checkReminders();
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      window.clearInterval(timerId);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [authReady, firebaseUser, profileReady, notifEnabled, activeShift.startTime]);
+
+  const handleToggleNotifications = async () => {
+    setNotifFeedback(null);
+    if (notifEnabled && notifPermission === 'granted') {
+      saveNotificationsEnabled(false);
+      setNotifEnabled(false);
+      setNotifFeedback({
+        text:
+          locale === 'mn'
+            ? 'Ажлын цагийн мэдэгдлийг түр унтраалаа.'
+            : 'Work start notifications turned off.',
+        error: false,
+      });
+      return;
+    }
+
+    setNotifBusy(true);
+    try {
+      const perm = await requestBrowserNotificationPermission();
+      setNotifPermission(perm);
+      if (perm === 'granted') {
+        saveNotificationsEnabled(true);
+        setNotifEnabled(true);
+        setNotifFeedback({
+          text:
+            locale === 'mn'
+              ? `Идэвхжлээ: ${shiftTimeOffsetLabel(activeShift.startTime, -5)} болон ${shiftTimeOffsetLabel(activeShift.startTime, 5)}-д мэдэгдэнэ.`
+              : `Enabled: reminders at ${shiftTimeOffsetLabel(activeShift.startTime, -5)} and ${shiftTimeOffsetLabel(activeShift.startTime, 5)} (UB time).`,
+          error: false,
+        });
+      } else if (perm === 'denied') {
+        saveNotificationsEnabled(false);
+        setNotifEnabled(false);
+        setNotifFeedback({
+          text:
+            locale === 'mn'
+              ? 'Хөтөч мэдэгдлийг блоклосон байна. Хөтчийн тохиргооноос зөвшөөрнө үү.'
+              : 'Notifications are blocked by your browser. Allow them in site settings.',
+          error: true,
+        });
+      } else {
+        setNotifFeedback({
+          text:
+            locale === 'mn'
+              ? 'Энэ хөтөч мэдэгдэл дэмжихгүй байна. Апп доторх сануулга ажиллана.'
+              : 'Browser notifications are not supported here. In-app reminders remain active.',
+          error: true,
+        });
+      }
+    } finally {
+      setNotifBusy(false);
+    }
+  };
+
+  const handleTestNotification = async () => {
+    setNotifFeedback(null);
+    const copy = buildShiftReminderCopy('test', activeShift.startTime, locale);
+    setNotifBanner(copy);
+    if (notifPermission === 'granted') {
+      const ok = await showBrowserNotification(copy.title, copy.body, 'bgc-time-test');
+      setNotifFeedback({
+        text: ok
+          ? locale === 'mn'
+            ? 'Туршилтын мэдэгдэл илгээлээ.'
+            : 'Test notification sent.'
+          : locale === 'mn'
+          ? 'Апп доторх сануулга харууллаа (хөтөч мэдэгдэл илгээж чадсангүй).'
+          : 'Displayed in-app alert (browser notification was blocked).',
+        error: !ok,
+      });
+    } else {
+      setNotifFeedback({
+        text:
+          locale === 'mn'
+            ? 'Апп доторх сануулга харууллаа. Хөтчийн мэдэгдэл авахын тулд эхлээд идэвхжүүлнэ үү.'
+            : 'Displayed in-app preview. Enable notifications first for browser push alerts.',
+        error: false,
+      });
+    }
+  };
 
   const writeAuditLog = async (entity: string, action: string, detail: string) => {
     if (!canViewDirectory || !firebaseUser) return;
@@ -1918,6 +2070,30 @@ export default function App() {
                     type="button"
                     role="menuitem"
                     onClick={() => {
+                      setShowMenu(false);
+                      setNotifPermission(getBrowserNotificationPermission());
+                      setNotifFeedback(null);
+                      setShowNotifModal(true);
+                    }}
+                    className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {notifEnabled && notifPermission === 'granted' ? (
+                        <Bell className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <BellOff className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                      )}
+                      {locale === 'mn' ? 'Мэдэгдэл' : 'Notifications'}
+                    </span>
+                    {notifEnabled && notifPermission === 'granted' && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
                       setDark((d) => !d);
                       setShowMenu(false);
                     }}
@@ -1991,6 +2167,37 @@ export default function App() {
             >
               {locale === 'mn' ? 'Үргэлжлүүлэх' : 'Stay signed in'}
             </button>
+          </div>
+        )}
+
+        {notifBanner && (
+          <div className="px-4 py-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-900 dark:text-blue-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Bell className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">{notifBanner.title}</div>
+                <div className="text-blue-800/80 dark:text-blue-200/80">{notifBanner.body}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setView('clock');
+                  setNotifBanner(null);
+                }}
+                className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+              >
+                {locale === 'mn' ? 'Ирц бүртгэх' : 'Clock in'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotifBanner(null)}
+                className="underline font-medium"
+              >
+                {locale === 'mn' ? 'Хаах' : 'Dismiss'}
+              </button>
+            </div>
           </div>
         )}
 
@@ -2290,6 +2497,117 @@ export default function App() {
                   : locale === 'mn' ? 'Хадгалах' : 'Update password'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showNotifModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+          onClick={() => setShowNotifModal(false)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <Bell className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                {locale === 'mn' ? 'Ажлын цагийн мэдэгдэл' : 'Work Start Notifications'}
+              </h2>
+              <button
+                onClick={() => setShowNotifModal(false)}
+                aria-label="Close"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">{locale === 'mn' ? 'Төлөв' : 'Status'}</span>
+                <span
+                  className={`font-semibold ${
+                    notifEnabled && notifPermission === 'granted'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : notifPermission === 'denied'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {notifPermission === 'unsupported'
+                    ? locale === 'mn' ? 'Дэмжихгүй' : 'Unsupported'
+                    : notifPermission === 'denied'
+                    ? locale === 'mn' ? 'Блоклогдсон' : 'Blocked'
+                    : notifEnabled && notifPermission === 'granted'
+                    ? locale === 'mn' ? 'Идэвхтэй' : 'Enabled'
+                    : locale === 'mn' ? 'Идэвхгүй' : 'Off'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">{locale === 'mn' ? 'Ээлж эхлэх' : 'Shift starts'}</span>
+                <span className="font-mono-num font-semibold text-slate-900 dark:text-white">
+                  {activeShift.startTime} (UB)
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">{locale === 'mn' ? '5 мин өмнө' : '5 min before'}</span>
+                <span className="font-mono-num text-blue-600 dark:text-blue-400 font-semibold">
+                  {shiftTimeOffsetLabel(activeShift.startTime, -5)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">{locale === 'mn' ? '5 мин дараа' : '5 min after'}</span>
+                <span className="font-mono-num text-amber-600 dark:text-amber-400 font-semibold">
+                  {shiftTimeOffsetLabel(activeShift.startTime, 5)}
+                </span>
+              </div>
+            </div>
+
+            {notifFeedback && (
+              <div
+                className={`px-3 py-2 rounded-xl text-xs border ${
+                  notifFeedback.error
+                    ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-200'
+                }`}
+              >
+                {notifFeedback.text}
+              </div>
+            )}
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              {locale === 'mn'
+                ? 'Өдөр бүрийн ирц бүртгүүлээгүй үед дээрх цагуудад хөтчийн мэдэгдэл илгээнэ. Цагийн мэдэгдлийг авахын тулд хөтчийн цонх нээлттэй байх шаардлагатай.'
+                : 'Reminders fire on the times above only if you have not clocked in yet that day. Keep the browser tab open for scheduled client-side notifications.'}
+            </p>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={notifBusy}
+                onClick={() => void handleToggleNotifications()}
+                className={`w-full h-10 rounded-xl text-sm font-semibold transition-colors disabled:opacity-60 ${
+                  notifEnabled && notifPermission === 'granted'
+                    ? 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    : 'bg-blue-600 hover:bg-blue-700 text-white'
+                }`}
+              >
+                {notifBusy
+                  ? locale === 'mn' ? 'Түр хүлээнэ үү...' : 'Please wait...'
+                  : notifEnabled && notifPermission === 'granted'
+                  ? locale === 'mn' ? 'Мэдэгдэл унтраах' : 'Disable Notifications'
+                  : locale === 'mn' ? 'Мэдэгдэл идэвхжүүлэх' : 'Enable Browser Notifications'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTestNotification()}
+                className="w-full h-10 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 text-xs font-semibold transition-colors"
+              >
+                {locale === 'mn' ? 'Туршилтын мэдэгдэл илгээх' : 'Send Test Notification'}
+              </button>
+            </div>
           </div>
         </div>
       )}
