@@ -230,7 +230,7 @@ export function LoginGate({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
+    <div className="large-text min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
       <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
         <span className="text-xl font-bold tracking-tight text-blue-600 dark:text-blue-400">
           BGC Time
@@ -262,7 +262,7 @@ export function LoginGate({
       </div>
 
       <div className="flex-1 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 space-y-6">
+        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6">
           <div className="space-y-2">
             <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center">
               <ShieldCheck className="w-6 h-6" />

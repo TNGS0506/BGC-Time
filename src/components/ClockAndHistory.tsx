@@ -339,7 +339,7 @@ export function ClockView({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {[
               {
                 id: 'office' as const,
@@ -384,7 +384,7 @@ export function ClockView({
                 }`}
               >
                 <MapPin className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{opt.label}</span>
+                <span>{opt.label}</span>
               </button>
             ))}
           </div>
@@ -545,7 +545,7 @@ export function HistoryView({ locale, employee, records }: HistoryViewProps) {
                 >
                   <span>{c.day}</span>
                   {c.status !== 'none' && (
-                    <span className="text-[9px] font-sans leading-none mt-0.5 truncate max-w-full px-0.5">
+                    <span className="text-[13px] font-sans leading-none mt-0.5">
                       {c.status === 'onTime'
                         ? locale === 'mn' ? 'Хэв' : 'OK'
                         : c.status === 'late'
@@ -622,8 +622,11 @@ export function HistoryView({ locale, employee, records }: HistoryViewProps) {
                 >
                   <div>
                     <div className="text-sm font-medium text-slate-900 dark:text-white font-mono-num">
-                      {r.workDate} · {formatUbTime(r.clockInUtc)} –{' '}
-                      {r.clockOutUtc ? formatUbTime(r.clockOutUtc) : '...'}
+                      {r.workDate} ·{' '}
+                      <span className="whitespace-nowrap">
+                        {formatUbTime(r.clockInUtc)} –{' '}
+                        {r.clockOutUtc ? formatUbTime(r.clockOutUtc) : '...'}
+                      </span>
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                       {r.lateMinutes > 0
