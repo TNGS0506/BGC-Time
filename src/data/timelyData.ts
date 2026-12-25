@@ -51,7 +51,8 @@ export interface Employee {
   remoteAllowed: boolean;
   leaveBalance: number;
   active: boolean;
-  shiftId: string;
+  /** null until an admin or manager assigns a shift. */
+  shiftId: string | null;
   workLocationIds?: string[];
 }
 

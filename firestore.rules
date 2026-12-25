@@ -117,7 +117,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'displayName', 'code', 'role', 'department',
           'position', 'baseSalary', 'allowances', 'remoteAllowed',
-          'leaveBalance', 'active', 'workLocationIds', 'createdAt', 'updatedAt'
+          'leaveBalance', 'active', 'workLocationIds', 'shiftId', 'createdAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
         isValidId(data.uid) &&
@@ -132,6 +132,7 @@ service cloud.firestore {
         data.leaveBalance is number && data.leaveBalance >= 0 && data.leaveBalance <= 120 &&
         data.active is bool &&
         (!('workLocationIds' in data) || (data.workLocationIds is list && data.workLocationIds.size() <= 30)) &&
+        (!('shiftId' in data) || data.shiftId in ['shift-day', 'shift-night']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

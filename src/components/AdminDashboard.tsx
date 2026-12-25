@@ -26,6 +26,7 @@ import {
   exportPayrollWorkbook,
   parsePayrollWorkbook,
 } from '../lib/payrollExcel';
+import { currentAttendance, findShift } from '../lib/shifts';
 import {
   Announcement,
   AttendanceRecord,
@@ -86,6 +87,7 @@ interface AdminDashboardProps {
       active: boolean;
       phone: string;
       workLocationIds: string[];
+      shiftId: string | null;
     },
   ) => Promise<{ ok: boolean; message?: string }>;
   onImportSalaries: (
@@ -141,6 +143,7 @@ export function AdminDashboard({
   const [newEmpRole, setNewEmpRole] = useState<'employee' | 'manager' | 'finance' | 'admin'>('employee');
   const [newEmpSalary, setNewEmpSalary] = useState('3000000');
   const [newEmpRemote, setNewEmpRemote] = useState(false);
+  const [newEmpShiftId, setNewEmpShiftId] = useState('');
   const [newEmpLocationIds, setNewEmpLocationIds] = useState<string[]>([]);
   const [empBusy, setEmpBusy] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);
@@ -164,6 +167,7 @@ export function AdminDashboard({
     active: boolean;
     phone: string;
     workLocationIds: string[];
+    shiftId: string | null;
   } | null>(null);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -219,8 +223,15 @@ export function AdminDashboard({
   const [locError, setLocError] = useState<string | null>(null);
   const selectedManualUser = manualUser || employees[0]?.id || '';
 
-  const todayStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-  const today = records.filter((r) => r.workDate === todayStr || r.workDate === '2026-12-21');
+  const shiftLabel = (s: ShiftTemplate) => `${s.name} (${s.startTime} – ${s.endTime})`;
+  const formatEmployeeShift = (shiftId: string | null) => {
+    const shift = findShift(shifts, shiftId);
+    return shift ? shiftLabel(shift) : '—';
+  };
+
+  const today = currentAttendance(records, Date.now(), (userId) =>
+    findShift(shifts, employees.find((e) => e.id === userId)?.shiftId),
+  );
   const workingNow = today.filter((r) => r.clockOutUtc === null).length;
   const lateToday = today.filter((r) => r.lateMinutes > 0).length;
   const onLeaveToday = requests.filter((r) => r.status === 'approved' && r.type.startsWith('leave_')).length;
@@ -893,7 +904,7 @@ export function AdminDashboard({
                     remoteAllowed: newEmpRemote,
                     leaveBalance: 15,
                     active: true,
-                    shiftId: shifts[0]?.id ?? 'shift-day',
+                    shiftId: newEmpShiftId || null,
                     workLocationIds: newEmpLocationIds,
                     initialPassword: issuedPass,
                   });
@@ -912,6 +923,7 @@ export function AdminDashboard({
                   setNewEmpPhone('');
                   setNewEmpRemote(false);
                   setNewEmpLocationIds([]);
+                  setNewEmpShiftId('');
                   setNewEmpRole('employee');
                   setNewEmpPassword(generateTempPassword(10));
                 } finally {
@@ -920,7 +932,7 @@ export function AdminDashboard({
               }}
               className="space-y-3"
             >
-              <div className={`grid grid-cols-1 sm:grid-cols-2 ${isAdmin ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-3`}>
+              <div className={`grid grid-cols-1 sm:grid-cols-2 ${isAdmin ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-3`}>
                 <input
                   value={newEmpName}
                   onChange={(e) => setNewEmpName(e.target.value)}
@@ -990,6 +1002,19 @@ export function AdminDashboard({
                   {DEPARTMENTS.map((dept) => (
                     <option key={dept} value={dept}>
                       {dept}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={newEmpShiftId}
+                  onChange={(e) => setNewEmpShiftId(e.target.value)}
+                  aria-label={locale === 'mn' ? 'Ээлж' : 'Shift'}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  <option value="">{locale === 'mn' ? 'Ээлж оноогоогүй' : 'No shift assigned'}</option>
+                  {shifts.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {shiftLabel(s)}
                     </option>
                   ))}
                 </select>
@@ -1075,6 +1100,7 @@ export function AdminDashboard({
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Утас' : 'Phone'}</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Хэлтэс' : 'Department'}</th>
                   <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Байршил' : 'Locations'}</th>
+                  <th className="px-5 py-3 font-medium">{locale === 'mn' ? 'Ээлж' : 'Shift'}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.baseSalary}</th>
                   <th className="px-5 py-3 font-medium text-right">{t.remote}</th>
                   {isAdmin && (
@@ -1126,6 +1152,9 @@ export function AdminDashboard({
                     <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300 max-w-[200px] truncate" title={formatEmployeeLocations(e.workLocationIds)}>
                       {formatEmployeeLocations(e.workLocationIds)}
                     </td>
+                    <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300">
+                      {formatEmployeeShift(e.shiftId)}
+                    </td>
                     <td className="px-5 py-3 font-mono-num text-right">{formatMnt(e.baseSalary)}</td>
                     <td className="px-5 py-3 text-right">
                       {isAdmin ? (
@@ -1175,6 +1204,7 @@ export function AdminDashboard({
                               active: e.active,
                               phone: e.phone,
                               workLocationIds: e.workLocationIds ?? [],
+                              shiftId: e.shiftId,
                             });
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1366,6 +1396,26 @@ export function AdminDashboard({
                         readOnly
                         className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/50 px-3 py-2 text-sm font-mono-num text-slate-500 cursor-not-allowed"
                       />
+                    </div>
+                    <div>
+                      <label htmlFor="edit-shift" className="block text-xs text-slate-500 mb-1">
+                        {locale === 'mn' ? 'Ээлж' : 'Shift'}
+                      </label>
+                      <select
+                        id="edit-shift"
+                        value={editingEmp.shiftId ?? ''}
+                        onChange={(ev) =>
+                          setEditingEmp({ ...editingEmp, shiftId: ev.target.value || null })
+                        }
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      >
+                        <option value="">{locale === 'mn' ? 'Ээлж оноогоогүй' : 'No shift assigned'}</option>
+                        {shifts.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {shiftLabel(s)}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div>
                       <label className="block text-xs text-slate-500 mb-1">

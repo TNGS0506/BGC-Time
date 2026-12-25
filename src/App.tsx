@@ -10,6 +10,7 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -69,6 +70,14 @@ import {
   shiftTimeOffsetLabel,
   showBrowserNotification,
 } from './lib/shiftNotifications';
+import {
+  earlyLeaveMinutes,
+  findShift,
+  lateMinutes,
+  scheduledWorkMinutes,
+  shiftBounds,
+  shiftWorkDate,
+} from './lib/shifts';
 
 type MainView = 'clock' | 'history' | 'requests' | 'payroll' | 'admin';
 
@@ -86,6 +95,8 @@ interface PendingOfflineClockIn {
   insideGeofence: boolean;
   isRemote: boolean;
   isMockLocation: boolean;
+  /** Missing on entries queued before lateness was calculated. */
+  lateMinutes?: number;
 }
 
 const OFFLINE_QUEUE_KEY = 'bgc_time_offline_queue_v1';
@@ -452,7 +463,7 @@ export default function App() {
             remoteAllowed: Boolean(d.remoteAllowed),
             leaveBalance: Number(d.leaveBalance ?? 15),
             active: isUserActive,
-            shiftId: INITIAL_SHIFTS[0].id,
+            shiftId: typeof d.shiftId === 'string' ? d.shiftId : null,
             workLocationIds: Array.isArray(d.workLocationIds)
               ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
               : [],
@@ -834,7 +845,7 @@ export default function App() {
                   remoteAllowed: Boolean(d.remoteAllowed),
                   leaveBalance: Number(d.leaveBalance ?? 15),
                   active: d.active !== false,
-                  shiftId: INITIAL_SHIFTS[0].id,
+                  shiftId: typeof d.shiftId === 'string' ? d.shiftId : null,
                   workLocationIds: Array.isArray(d.workLocationIds)
                     ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
                     : [],
@@ -923,7 +934,7 @@ export default function App() {
       insideGeofence: q.insideGeofence,
       isRemote: q.isRemote,
       isMockLocation: q.isMockLocation,
-      lateMinutes: 0,
+      lateMinutes: q.lateMinutes ?? 0,
       earlyLeaveMinutes: 0,
       workedMinutes: 0,
       overtimeMinutes: 0,
@@ -957,7 +968,7 @@ export default function App() {
       remoteAllowed: isAdmin,
       leaveBalance: 15,
       active: true,
-      shiftId: INITIAL_SHIFTS[0].id,
+      shiftId: null,
     };
   }, [ownProfile, employees, firebaseUser, isAdmin, userRole]);
 
@@ -970,7 +981,8 @@ export default function App() {
   }, [employees, currentEmployee, employeePhones]);
 
   const t = COPY[locale];
-  const activeShift = INITIAL_SHIFTS[0];
+  const assignedShift = findShift(INITIAL_SHIFTS, currentEmployee.shiftId);
+  const activeShift = assignedShift ?? INITIAL_SHIFTS[0];
 
   const clockedInTodayRef = useRef(false);
   useEffect(() => {
@@ -1136,7 +1148,7 @@ export default function App() {
           insideGeofence: item.insideGeofence,
           isRemote: item.isRemote,
           isMockLocation: item.isMockLocation,
-          lateMinutes: 0,
+          lateMinutes: item.lateMinutes ?? 0,
           earlyLeaveMinutes: 0,
           workedMinutes: 0,
           overtimeMinutes: 0,
@@ -1182,8 +1194,16 @@ export default function App() {
     }
 
     const id = `att-${Date.now()}`;
-    const nowUtc = new Date().toISOString();
-    const workDate = ubTodayDateStr();
+    const nowMs = Date.now();
+    const nowUtc = new Date(nowMs).toISOString();
+    const workDate = shiftWorkDate(nowMs, assignedShift);
+    // Coming back after a clock-out on the same shift is not a late arrival.
+    const isReturning = records.some(
+      (r) => r.userId === currentEmployee.id && r.workDate === workDate,
+    );
+    const late = isReturning
+      ? 0
+      : lateMinutes(nowMs, workDate, assignedShift, settings.graceMinutes);
 
     if (isOffline) {
       setOfflineQueue((prev) => [
@@ -1201,6 +1221,7 @@ export default function App() {
           insideGeofence: params.insideGeofence,
           isRemote: params.isRemote,
           isMockLocation: params.isMockLocation,
+          lateMinutes: late,
         },
         ...prev,
       ]);
@@ -1218,7 +1239,7 @@ export default function App() {
       insideGeofence: params.insideGeofence,
       isRemote: params.isRemote,
       isMockLocation: params.isMockLocation,
-      lateMinutes: 0,
+      lateMinutes: late,
       earlyLeaveMinutes: 0,
       workedMinutes: 0,
       overtimeMinutes: 0,
@@ -1265,7 +1286,12 @@ export default function App() {
       await updateDoc(doc(db, 'attendance', recordId), {
         clockOutIso: nowUtc,
         workedMinutes: mins,
-        earlyLeaveMinutes: 0,
+        earlyLeaveMinutes: earlyLeaveMinutes(
+          Date.parse(target.clockInUtc),
+          Date.parse(nowUtc),
+          target.workDate,
+          assignedShift,
+        ),
         overtimeMinutes: Math.max(0, mins - 480),
         updatedAt: serverTimestamp(),
       });
@@ -1355,12 +1381,14 @@ export default function App() {
           const emp = employeeDirectory.find((e) => e.id === target.userId);
           const attId = `att-corr-${Date.now()}`;
           const baseLoc = locations[0];
+          const shift = findShift(INITIAL_SHIFTS, emp?.shiftId) ?? INITIAL_SHIFTS[0];
+          const { startMs, endMs } = shiftBounds(target.startDate, shift);
           await setDoc(doc(db, 'attendance', attId), {
             userId: target.userId,
             employeeName: (emp?.fullName ?? 'Employee').slice(0, 100),
             workDate: target.startDate,
-            clockInIso: `${target.startDate}T01:00:00Z`,
-            clockOutIso: `${target.startDate}T10:00:00Z`,
+            clockInIso: new Date(startMs).toISOString(),
+            clockOutIso: new Date(endMs).toISOString(),
             inLat: baseLoc?.lat ?? 47.9185,
             inLng: baseLoc?.lng ?? 106.9176,
             distanceMeters: 0,
@@ -1369,7 +1397,7 @@ export default function App() {
             isMockLocation: false,
             lateMinutes: 0,
             earlyLeaveMinutes: 0,
-            workedMinutes: 480,
+            workedMinutes: scheduledWorkMinutes(shift),
             overtimeMinutes: 0,
             source: 'request_correction',
             notes: target.reason.slice(0, 400),
@@ -1531,6 +1559,7 @@ export default function App() {
         workLocationIds: Array.isArray(emp.workLocationIds)
           ? emp.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 30)
           : [],
+        ...(emp.shiftId ? { shiftId: emp.shiftId } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1578,6 +1607,7 @@ export default function App() {
       active: boolean;
       phone: string;
       workLocationIds: string[];
+      shiftId: string | null;
     },
   ): Promise<{ ok: boolean; message?: string }> => {
     if (!isAdmin || !firebaseUser) {
@@ -1611,6 +1641,9 @@ export default function App() {
         remoteAllowed: Boolean(updates.remoteAllowed),
         active: Boolean(nextActive),
         workLocationIds: nextLocationIds,
+        ...(updates.shiftId !== (existingTarget?.shiftId ?? null)
+          ? { shiftId: updates.shiftId ?? deleteField() }
+          : {}),
         updatedAt: serverTimestamp(),
       });
 
@@ -1663,6 +1696,7 @@ export default function App() {
                 leaveBalance: Math.max(0, Math.min(120, Number(updates.leaveBalance) || 0)),
                 remoteAllowed: Boolean(updates.remoteAllowed),
                 workLocationIds: nextLocationIds,
+                shiftId: updates.shiftId,
               }
             : prev,
         );
@@ -1813,17 +1847,19 @@ export default function App() {
   };
 
   const handleManualAddRecord = async (userId: string, workDate: string, note: string) => {
-    if (!isStaff || !firebaseUser) return;
+    if (!isStaff || !firebaseUser || !workDate) return;
     const emp = employeeDirectory.find((e) => e.id === userId);
     const id = `att-man-${Date.now()}`;
     const baseLoc = locations[0];
+    const shift = findShift(INITIAL_SHIFTS, emp?.shiftId) ?? INITIAL_SHIFTS[0];
+    const { startMs, endMs } = shiftBounds(workDate, shift);
     try {
       await setDoc(doc(db, 'attendance', id), {
         userId,
         employeeName: (emp?.fullName ?? userId).slice(0, 100),
         workDate,
-        clockInIso: `${workDate}T01:00:00Z`,
-        clockOutIso: `${workDate}T10:00:00Z`,
+        clockInIso: new Date(startMs).toISOString(),
+        clockOutIso: new Date(endMs).toISOString(),
         inLat: baseLoc?.lat ?? 47.9185,
         inLng: baseLoc?.lng ?? 106.9176,
         distanceMeters: 0,
@@ -1832,7 +1868,7 @@ export default function App() {
         isMockLocation: false,
         lateMinutes: 0,
         earlyLeaveMinutes: 0,
-        workedMinutes: 480,
+        workedMinutes: scheduledWorkMinutes(shift),
         overtimeMinutes: 0,
         source: 'admin_manual',
         notes: note.slice(0, 400),
