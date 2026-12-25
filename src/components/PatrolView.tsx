@@ -18,9 +18,19 @@ interface PatrolViewProps {
   userId: string;
   locations: WorkLocation[];
   patrol: PatrolStatus;
+  liveDataEpoch: number;
+  recoverLiveData: (err: unknown, epoch: number) => boolean;
 }
 
-export function PatrolView({ locale, employee, userId, locations, patrol }: PatrolViewProps) {
+export function PatrolView({
+  locale,
+  employee,
+  userId,
+  locations,
+  patrol,
+  liveDataEpoch,
+  recoverLiveData,
+}: PatrolViewProps) {
   const mn = locale === 'mn';
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [scans, setScans] = useState<CheckpointScan[]>([]);
@@ -33,7 +43,9 @@ export function PatrolView({ locale, employee, userId, locations, patrol }: Patr
   useEffect(() => () => abortRef.current?.abort(), []);
 
   useEffect(() => {
+    setLoadFailed(false);
     const onError = (err: unknown) => {
+      if (recoverLiveData(err, liveDataEpoch)) return;
       console.error('Patrol list:', err);
       setLoadFailed(true);
     };
@@ -55,7 +67,8 @@ export function PatrolView({ locale, employee, userId, locations, patrol }: Patr
       ),
     ];
     return () => unsubs.forEach((fn) => fn());
-  }, [userId, workDate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, workDate, liveDataEpoch]);
 
   const siteIds = employee.workLocationIds ?? [];
   const mine = checkpoints
