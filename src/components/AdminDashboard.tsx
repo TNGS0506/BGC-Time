@@ -1,4 +1,4 @@
-import { ChangeEvent, useRef, useState } from 'react';
+import { type ReactNode, ChangeEvent, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -49,6 +49,7 @@ import {
 import { GeofenceMap } from './GeofenceMap';
 
 type AdminSubTab =
+  | 'checkins'
   | 'dashboard'
   | 'attendance'
   | 'employees'
@@ -58,6 +59,7 @@ type AdminSubTab =
   | 'settings';
 
 interface AdminDashboardProps {
+  checkinBoard?: ReactNode;
   locale: Locale;
   isAdmin: boolean;
   userRole: 'employee' | 'manager' | 'finance' | 'admin';
@@ -105,6 +107,7 @@ interface AdminDashboardProps {
 }
 
 export function AdminDashboard({
+  checkinBoard,
   locale,
   isAdmin,
   userRole,
@@ -409,6 +412,7 @@ export function AdminDashboard({
       ]
     : [
         { id: 'dashboard', label: locale === 'mn' ? 'Хяналт' : 'Overview' },
+        { id: 'checkins', label: locale === 'mn' ? 'Цагийн мэдээ' : 'Hourly Check-ins' },
         { id: 'attendance', label: locale === 'mn' ? 'Ажилчдын ирц' : 'Employee Attendance' },
         { id: 'employees', label: t.employees },
         { id: 'requests', label: t.requestsInbox },
@@ -2298,6 +2302,8 @@ export function AdminDashboard({
           </div>
         </div>
       )}
+
+      {tab === 'checkins' && checkinBoard}
 
       {tab === 'settings' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -276,6 +276,48 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    // The guard must be clocked in on this attendance record.
+    function isOnShift(attendanceId) {
+      return isValidId(attendanceId) &&
+        get(/databases/$(database)/documents/attendance/$(attendanceId)).data.userId == request.auth.uid &&
+        !('clockOutIso' in get(/databases/$(database)/documents/attendance/$(attendanceId)).data);
+    }
+
+    // An hourly check-in is accepted from 5 minutes before the hour until the next one opens.
+    function isOpenHour(slotAt) {
+      return slotAt is timestamp &&
+        slotAt.toMillis() % 3600000 == 0 &&
+        request.time >= slotAt - duration.value(5, 'm') &&
+        request.time < slotAt + duration.value(55, 'm');
+    }
+
+    function isValidCheckin(data, checkinId) {
+      return data.keys().hasOnly([
+          'userId', 'employeeName', 'attendanceId', 'kind', 'slotAt',
+          'lat', 'lng', 'accuracyMeters', 'hasAudio', 'createdAt'
+        ]) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+        isOnShift(data.attendanceId) &&
+        (
+          (
+            data.kind == 'ok' &&
+            isOpenHour(data.slotAt) &&
+            checkinId == data.attendanceId + '_' + string(data.slotAt.toMillis())
+          ) ||
+          (data.kind == 'help' && !('slotAt' in data))
+        ) &&
+        (
+          !data.keys().hasAny(['lat', 'lng', 'accuracyMeters']) ||
+          (
+            data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+            data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+            data.accuracyMeters is number && data.accuracyMeters >= 0
+          )
+        ) &&
+        data.hasAudio is bool &&
+        data.hasAudio == existsAfter(/databases/$(database)/documents/checkinAudio/$(checkinId));
+    }
+
     function isValidSession(data, userId) {
       return data.keys().hasAll(['userId', 'createdAt', 'lastActiveAt']) &&
         data.keys().hasOnly(['userId', 'createdAt', 'lastActiveAt']) &&
@@ -456,6 +498,51 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(requestId) && isAdmin() && hasActiveSession();
+    }
+
+    // Hourly check-ins and calls for help. A guard writes one once and cannot change it.
+    match /checkins/{checkinId} {
+      allow read: if isCompanyMember() && hasActiveSession() &&
+        (resource.data.userId == request.auth.uid || isStaff());
+      allow create: if isValidId(checkinId) && isCompanyMember() && hasActiveSession() &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isValidCheckin(incoming(), checkinId);
+      allow update: if isStaff() && hasActiveSession() &&
+        existing().kind == 'help' &&
+        !('handledBy' in existing()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['handledBy', 'handledByName', 'handledAt']) &&
+        incoming().handledBy == request.auth.uid &&
+        incoming().handledByName is string && incoming().handledByName.size() <= 100 &&
+        incoming().handledAt == request.time;
+      allow delete: if false;
+    }
+
+    // Voice recordings: only with the guard's consent, and deleted after 90 days.
+    match /checkinAudio/{checkinId} {
+      allow read: if isStaff() && hasActiveSession();
+      allow create: if isValidId(checkinId) && isCompanyMember() && hasActiveSession() &&
+        incoming().keys().hasOnly(['userId', 'mimeType', 'data', 'createdAt']) &&
+        incoming().userId == request.auth.uid &&
+        exists(/databases/$(database)/documents/recordingConsents/$(request.auth.uid)) &&
+        incoming().mimeType is string && incoming().mimeType.matches('^audio/.*') && incoming().mimeType.size() <= 60 &&
+        incoming().data is bytes && incoming().data.size() <= 900000 &&
+        incoming().createdAt == request.time &&
+        getAfter(/databases/$(database)/documents/checkins/$(checkinId)).data.userId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/checkins/$(checkinId)).data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isStaff() && hasActiveSession() &&
+        request.time > existing().createdAt + duration.value(90, 'd');
+    }
+
+    match /recordingConsents/{userId} {
+      allow get: if isOwner(userId) || (isStaff() && hasActiveSession());
+      allow create: if isOwner(userId) && isCompanyMember() && hasActiveSession() &&
+        incoming().keys().hasOnly(['userId', 'textVersion', 'agreedAt']) &&
+        incoming().userId == userId &&
+        incoming().textVersion is int &&
+        incoming().agreedAt == request.time;
+      allow delete: if isOwner(userId) && hasActiveSession();
     }
 
     match /announcements/{announcementId} {

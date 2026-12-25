@@ -25,3 +25,9 @@
 10. Employee creating `/requests/r1` with `status: "approved"` (state shortcutting).
 11. Employee listing all `/attendance` without scoping `where('userId', '==', uid)` (query scraping).
 12. Anyone attempting to update or delete `/auditLogs/{logId}` (audit tampering).
+
+## Hourly check-ins
+- A guard can create `/checkins/{attendanceId}_{slotMillis}` only for their own open attendance record, and only from 5 minutes before that hour until 55 minutes after it. Check-ins cannot be changed or deleted.
+- Calls for help can be marked as handled once, by a manager or admin.
+- `/checkinAudio/{checkinId}` needs the guard's `/recordingConsents/{uid}`. Only managers and admins can read it, and it can be deleted only after 90 days.
+- The 3-minute sign-out is enforced by the app, not by these rules. The app skips it for employees who are clocked in.
