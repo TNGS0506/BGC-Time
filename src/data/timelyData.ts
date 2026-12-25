@@ -491,6 +491,7 @@ export const COPY = {
   mn: {
     brand: 'BGC Time',
     navClock: 'Цаг',
+    navPatrol: 'Эргүүл',
     navHistory: 'Түүх',
     navRequests: 'Хүсэлт',
     navPayroll: 'Цалин',
@@ -569,6 +570,7 @@ export const COPY = {
   en: {
     brand: 'BGC Time',
     navClock: 'Clock',
+    navPatrol: 'Patrol',
     navHistory: 'History',
     navRequests: 'Requests',
     navPayroll: 'Payroll',

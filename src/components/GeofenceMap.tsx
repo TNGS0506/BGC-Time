@@ -12,6 +12,10 @@ interface GeofenceMapProps {
   draftPin?: { lat: number; lng: number; radiusMeters: number } | null;
   /** Optional today's attendance markers for admin overview */
   attendancePins?: { lat: number; lng: number; label: string; inside: boolean }[];
+  /** Optional patrol checkpoints */
+  checkpointPins?: { lat: number; lng: number; label: string; done: boolean }[];
+  /** Optional GPS track, oldest point first */
+  track?: { lat: number; lng: number }[];
   /** Click callback on the map canvas */
   onMapClick?: (lat: number, lng: number) => void;
   heightClass?: string;
@@ -19,12 +23,17 @@ interface GeofenceMapProps {
   zoom?: number;
 }
 
+const NO_PINS: NonNullable<GeofenceMapProps['checkpointPins']> = [];
+const NO_TRACK: NonNullable<GeofenceMapProps['track']> = [];
+
 export function GeofenceMap({
   locations,
   userPosition,
   userInside = false,
   draftPin,
   attendancePins = [],
+  checkpointPins = NO_PINS,
+  track = NO_TRACK,
   onMapClick,
   heightClass = 'h-72',
   center = [47.9185, 106.9176],
@@ -102,6 +111,25 @@ export function GeofenceMap({
         .addTo(group);
     });
 
+    if (track.length > 0) {
+      L.polyline(
+        track.map((p) => [p.lat, p.lng] as [number, number]),
+        { color: '#7C3AED', weight: 4, opacity: 0.8 },
+      ).addTo(group);
+    }
+
+    checkpointPins.forEach((pin) => {
+      L.circleMarker([pin.lat, pin.lng], {
+        radius: 9,
+        color: pin.done ? '#16A34A' : '#64748B',
+        weight: 3,
+        fillColor: '#FFFFFF',
+        fillOpacity: 1,
+      })
+        .bindTooltip(pin.label, { direction: 'top' })
+        .addTo(group);
+    });
+
     // Attendance markers (admin view)
     attendancePins.forEach((pin) => {
       L.circleMarker([pin.lat, pin.lng], {
@@ -149,7 +177,7 @@ export function GeofenceMap({
         .bindTooltip(userInside ? 'Inside radius' : 'Outside radius', { direction: 'top' })
         .addTo(group);
     }
-  }, [locations, userPosition, userInside, draftPin, attendancePins]);
+  }, [locations, userPosition, userInside, draftPin, attendancePins, checkpointPins, track]);
 
   // Smoothly pan to draft pin or user pin changes if far away
   useEffect(() => {

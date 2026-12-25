@@ -284,6 +284,68 @@ service cloud.firestore {
         data.lastActiveAt is timestamp;
     }
 
+    function isValidCheckpoint(data) {
+      return data.keys().hasOnly([
+          'name', 'locationId', 'lat', 'lng', 'radiusMeters',
+          'active', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidId(data.locationId) &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.radiusMeters is number && data.radiusMeters >= 10 && data.radiusMeters <= 500 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGps(data) {
+      return data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 1000000;
+    }
+
+    function isOwnShift(attendanceId, workDate) {
+      return isValidId(attendanceId) &&
+        get(/databases/$(database)/documents/attendance/$(attendanceId)).data.userId == request.auth.uid &&
+        get(/databases/$(database)/documents/attendance/$(attendanceId)).data.workDate == workDate;
+    }
+
+    function isValidScan(data) {
+      return data.keys().hasOnly([
+          'userId', 'employeeName', 'checkpointId', 'checkpointName', 'locationId', 'tagCode',
+          'workDate', 'attendanceId', 'scannedAtIso', 'method',
+          'lat', 'lng', 'accuracyMeters', 'createdAt'
+        ]) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+        isValidDateStr(data.workDate) &&
+        data.scannedAtIso is string && data.scannedAtIso.size() >= 10 && data.scannedAtIso.size() <= 40 &&
+        data.method in ['nfc', 'link'] &&
+        (!data.keys().hasAny(['lat', 'lng', 'accuracyMeters']) || isValidGps(data)) &&
+        (!('attendanceId' in data) || isOwnShift(data.attendanceId, data.workDate));
+    }
+
+    // The scan must carry the code stored on that checkpoint's tag.
+    function scanMatchesTag(data) {
+      return isValidId(data.tagCode) && isValidId(data.checkpointId) &&
+        get(/databases/$(database)/documents/checkpointTags/$(data.tagCode)).data.checkpointId == data.checkpointId &&
+        get(/databases/$(database)/documents/checkpoints/$(data.checkpointId)).data.active == true &&
+        get(/databases/$(database)/documents/checkpoints/$(data.checkpointId)).data.name == data.checkpointName &&
+        get(/databases/$(database)/documents/checkpoints/$(data.checkpointId)).data.locationId == data.locationId;
+    }
+
+    function isValidTrackPoint(data) {
+      return data.keys().hasOnly([
+          'userId', 'attendanceId', 'workDate', 'lat', 'lng',
+          'accuracyMeters', 'recordedAtIso', 'createdAt'
+        ]) &&
+        isValidGps(data) &&
+        isValidDateStr(data.workDate) &&
+        data.recordedAtIso is string && data.recordedAtIso.size() >= 10 && data.recordedAtIso.size() <= 40 &&
+        isOwnShift(data.attendanceId, data.workDate);
+    }
+
     // ------------------------------------------------------------------------
     // Collection Rules
     // ------------------------------------------------------------------------
@@ -427,6 +489,58 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(recordId) && isAdmin() && hasActiveSession();
+    }
+
+    match /checkpoints/{checkpointId} {
+      allow read: if isCompanyMember() && hasActiveSession();
+      allow create: if isValidId(checkpointId) && isStaff() && hasActiveSession() &&
+        isValidCheckpoint(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      // Name and position stay fixed so past scans keep their meaning.
+      allow update: if isStaff() && hasActiveSession() &&
+        isValidCheckpoint(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // The document id is the secret written on the NFC tag. A guard can look up
+    // a code they have read, but cannot list the codes.
+    match /checkpointTags/{tagCode} {
+      allow get: if isCompanyMember() && hasActiveSession();
+      allow list: if isStaff() && hasActiveSession();
+      allow create: if tagCode.matches('^[a-f0-9]{32}$') && isStaff() && hasActiveSession() &&
+        incoming().keys().hasOnly(['checkpointId', 'createdBy', 'createdAt']) &&
+        isValidId(incoming().checkpointId) &&
+        existsAfter(/databases/$(database)/documents/checkpoints/$(incoming().checkpointId)) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isStaff() && hasActiveSession();
+    }
+
+    // Patrol evidence: written once by the guard, never edited or deleted.
+    match /checkpointScans/{scanId} {
+      allow read: if isCompanyMember() && hasActiveSession() &&
+        (resource == null || resource.data.userId == request.auth.uid || isStaff());
+      allow create: if isValidId(scanId) && isCompanyMember() && hasActiveSession() &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isValidScan(incoming()) &&
+        scanMatchesTag(incoming());
+      allow update, delete: if false;
+    }
+
+    match /trackPoints/{pointId} {
+      allow read: if isCompanyMember() && hasActiveSession() &&
+        (resource.data.userId == request.auth.uid || isStaff());
+      allow create: if isValidId(pointId) && isCompanyMember() && hasActiveSession() &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isValidTrackPoint(incoming());
+      allow update, delete: if false;
     }
 
     match /requests/{requestId} {

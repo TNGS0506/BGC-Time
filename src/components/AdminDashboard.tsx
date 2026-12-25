@@ -46,6 +46,7 @@ import {
   formatUbTime,
 } from '../data/timelyData';
 import { GeofenceMap } from './GeofenceMap';
+import { PatrolAdmin } from './PatrolAdmin';
 
 type AdminSubTab =
   | 'dashboard'
@@ -54,6 +55,7 @@ type AdminSubTab =
   | 'requests'
   | 'reports'
   | 'locations'
+  | 'patrols'
   | 'settings';
 
 interface AdminDashboardProps {
@@ -100,6 +102,7 @@ interface AdminDashboardProps {
   onAddLocation: (loc: { name: string; address: string; lat: number; lng: number; radiusMeters: number }) => Promise<void> | void;
   onDeleteLocation: (id: string) => Promise<void> | void;
   onSeedDefaultLocations?: () => Promise<void> | void;
+  onAudit: (entity: string, action: string, detail: string) => Promise<void>;
 }
 
 export function AdminDashboard({
@@ -127,6 +130,7 @@ export function AdminDashboard({
   onAddLocation,
   onDeleteLocation,
   onSeedDefaultLocations,
+  onAudit,
 }: AdminDashboardProps) {
   const isFinance = !isAdmin && userRole === 'finance';
   const canExportPayrollExcel = isAdmin || userRole === 'finance';
@@ -399,6 +403,7 @@ export function AdminDashboard({
     : [
         { id: 'dashboard', label: locale === 'mn' ? 'Хяналт' : 'Overview' },
         { id: 'attendance', label: locale === 'mn' ? 'Ажилчдын ирц' : 'Employee Attendance' },
+        { id: 'patrols', label: locale === 'mn' ? 'Эргүүлийн бүртгэл' : 'Patrol records' },
         { id: 'employees', label: t.employees },
         { id: 'requests', label: t.requestsInbox },
         { id: 'reports', label: t.reportsPayroll },
@@ -2043,6 +2048,16 @@ export function AdminDashboard({
             </div>
           )}
         </div>
+      )}
+
+      {tab === 'patrols' && !isFinance && (
+        <PatrolAdmin
+          locale={locale}
+          currentUserId={currentUserId}
+          employees={employees}
+          locations={locations}
+          onAudit={onAudit}
+        />
       )}
 
       {tab === 'locations' && (
