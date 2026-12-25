@@ -58,7 +58,7 @@ export function RequestsView({
         onSubmit={handleSubmit}
         className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h3 className="text-base font-semibold text-slate-900 dark:text-white">
             {t.submitRequest}
           </h3>
@@ -84,7 +84,7 @@ export function RequestsView({
           </select>
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
               {locale === 'mn' ? 'Эхлэх' : 'Start'}
@@ -146,7 +146,7 @@ export function RequestsView({
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {myRequests.map((req) => (
-                <div key={req.id} className="px-6 py-4 flex items-start justify-between gap-4">
+                <div key={req.id} className="px-6 py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-4">
                   <div>
                     <div className="text-sm font-semibold text-slate-900 dark:text-white">
                       {REQUEST_TYPE_LABELS[req.type][locale]} ·{' '}
@@ -163,7 +163,7 @@ export function RequestsView({
                       </p>
                     )}
                   </div>
-                  <div className="text-right shrink-0 space-y-1">
+                  <div className="flex items-center gap-4 sm:block sm:text-right shrink-0 sm:space-y-1">
                     <div
                       className={`text-xs font-semibold ${
                         req.status === 'approved'
@@ -264,9 +264,9 @@ export function EmployeePayrollView({
           { label: t.ndsh, val: `-${formatMnt(p.socialInsurance)}` },
           { label: t.hhoat, val: `-${formatMnt(p.incomeTax)}` },
         ].map((row) => (
-          <div key={row.label} className="px-6 py-3.5 flex items-center justify-between text-sm">
+          <div key={row.label} className="px-6 py-3.5 flex items-center justify-between gap-4 text-sm">
             <span className="text-slate-600 dark:text-slate-300">{row.label}</span>
-            <span className="font-mono-num font-semibold text-slate-900 dark:text-white">
+            <span className="font-mono-num font-semibold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
               {row.val}
             </span>
           </div>

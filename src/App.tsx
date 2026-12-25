@@ -1918,7 +1918,7 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+      <div className="large-text min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
         {locale === 'mn' ? 'Ачаалж байна...' : 'Loading BGC Time...'}
       </div>
     );
@@ -1973,7 +1973,11 @@ export default function App() {
   const activeView: MainView = view === 'admin' && !canViewDirectory ? 'clock' : view;
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div
+      className={`min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 ${
+        activeView === 'admin' ? '' : 'large-text'
+      }`}
+    >
       {/* Strict 3-zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 no-print">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
@@ -2012,7 +2016,7 @@ export default function App() {
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 pb-24 md:pb-12">
         {/* Workspace Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-4 no-print">
-          <div>
+          <div className="md:flex-1 min-w-0">
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               {settings.orgName}
             </h1>
@@ -2037,7 +2041,7 @@ export default function App() {
               {showMenu && (
                 <div
                   role="menu"
-                  className="absolute left-0 mt-2 w-48 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg py-1.5 z-40"
+                  className="absolute left-0 md:left-auto md:right-0 mt-2 w-60 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg py-1.5 z-40"
                 >
                   <button
                     type="button"
@@ -2302,7 +2306,7 @@ export default function App() {
           onClick={() => setShowAccountModal(false)}
         >
           <div
-            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5 shadow-xl"
+            className="w-full max-w-md max-h-full overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -2413,9 +2417,9 @@ export default function App() {
                   setPassFeedback(null);
                   setShowPassModal(true);
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-10 py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
               >
-                <KeyRound className="w-3.5 h-3.5" />
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
                 {locale === 'mn' ? 'Нууц үг солих' : 'Change password'}
               </button>
               <button
@@ -2423,9 +2427,9 @@ export default function App() {
                   setShowAccountModal(false);
                   void endSessionAndSignOut();
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-10 py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
               >
-                <LogOut className="w-3.5 h-3.5" />
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
                 {locale === 'mn' ? 'Гарах / Өөр эрхээр' : 'Sign out / Switch'}
               </button>
             </div>
@@ -2436,7 +2440,7 @@ export default function App() {
       {/* Change Password Modal */}
       {showPassModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+          <div className="w-full max-w-sm max-h-full overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
                 {locale === 'mn' ? 'Нууц үг солих' : 'Change password'}
@@ -2507,7 +2511,7 @@ export default function App() {
           onClick={() => setShowNotifModal(false)}
         >
           <div
-            className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
+            className="w-full max-w-sm max-h-full overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -2577,7 +2581,7 @@ export default function App() {
               </div>
             )}
 
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {locale === 'mn'
                 ? 'Өдөр бүрийн ирц бүртгүүлээгүй үед дээрх цагуудад хөтчийн мэдэгдэл илгээнэ. Цагийн мэдэгдлийг авахын тулд хөтчийн цонх нээлттэй байх шаардлагатай.'
                 : 'Reminders fire on the times above only if you have not clocked in yet that day. Keep the browser tab open for scheduled client-side notifications.'}
@@ -2622,7 +2626,7 @@ export default function App() {
           <button
             key={link.id}
             onClick={() => setView(link.id)}
-            className={`flex items-center justify-center text-[11px] font-semibold transition-colors ${
+            className={`flex items-center justify-center px-1 text-[15px] leading-tight font-semibold transition-colors ${
               activeView === link.id
                 ? 'text-blue-600 dark:text-blue-400'
                 : 'text-slate-500 dark:text-slate-400'
