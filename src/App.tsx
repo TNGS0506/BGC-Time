@@ -110,6 +110,7 @@ const OFFLINE_QUEUE_KEY = 'bgc_time_offline_queue_v1';
 const IDLE_TIMEOUT_MS = 3 * 60 * 1000;
 const IDLE_WARNING_MS = 30 * 1000;
 const SESSION_HEARTBEAT_MS = 20 * 1000;
+const LIVE_DATA_RETRY_MS = 30 * 1000;
 const LAST_ACTIVITY_KEY = 'bgc_time_last_activity';
 const FRESH_LOGIN_KEY = 'bgc_time_fresh_login';
 /** Holds the user id of a guard who is clocked in on this phone. */
@@ -218,6 +219,7 @@ export default function App() {
   const [attendanceLoaded, setAttendanceLoaded] = useState(false);
   /** Increased to restart the live data after the sign-in was refreshed. */
   const [liveDataEpoch, setLiveDataEpoch] = useState(0);
+  const recoveryRef = useRef({ epoch: -1, at: 0 });
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passBusy, setPassBusy] = useState(false);
@@ -657,6 +659,43 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, firebaseUser, profileReady]);
 
+  const keepSignedIn = async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    lastActivityRef.current = Date.now();
+    lastHeartbeatRef.current = Date.now();
+    await updateDoc(doc(db, 'sessions', uid), { lastActiveAt: serverTimestamp() });
+  };
+
+  /**
+   * A phone that slept past the session limit has its live lists refused when it wakes. For someone
+   * who stays signed in, renews the session and reopens every list. Returns false when the error is
+   * not of that kind, or when the lists were refused again right after a renewal.
+   */
+  const recoverLiveData = (err: unknown, epoch: number): boolean => {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : '';
+    if (code !== 'permission-denied' || !staySignedInRef.current || signingOutRef.current) {
+      return false;
+    }
+    if (recoveryRef.current.epoch >= epoch) return true;
+    if (Date.now() - recoveryRef.current.at < LIVE_DATA_RETRY_MS) return false;
+    recoveryRef.current = { epoch, at: Date.now() };
+    void keepSignedIn()
+      .then(() => {
+        recoveryRef.current.at = Date.now();
+        setLiveDataEpoch((n) => n + 1);
+      })
+      .catch(() =>
+        // The session is gone, for example because this person signed out on another phone.
+        endSessionAndSignOut(
+          localeRef.current === 'mn'
+            ? 'Таны сессийн хугацаа дууссан байна. Дахин нэвтэрнэ үү.'
+            : 'Your session has expired. Please sign in again.',
+        ),
+      );
+    return true;
+  };
+
   // 3. Real-time Firestore subscriptions (strictly gated on authReady && firebaseUser && profileReady)
   useEffect(() => {
     if (!authReady || !firebaseUser || !profileReady) return;
@@ -665,6 +704,7 @@ export default function App() {
 
     const onSubError = (err: unknown, path: string) => {
       if (signingOutRef.current) return;
+      if (recoverLiveData(err, liveDataEpoch)) return;
       const code =
         err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
       const rawMsg = err instanceof Error ? err.message : String(err);
@@ -685,11 +725,6 @@ export default function App() {
             const rawLast = sessionSnap.data().lastActiveAt;
             const serverLastMs = rawLast instanceof Timestamp ? rawLast.toMillis() : 0;
             if (!serverLastMs || Date.now() - serverLastMs >= IDLE_TIMEOUT_MS) {
-              if (staySignedInRef.current) {
-                await updateDoc(doc(db, 'sessions', uid), { lastActiveAt: serverTimestamp() });
-                setLiveDataEpoch((n) => n + 1);
-                return;
-              }
               await endSessionAndSignOut(
                 localeRef.current === 'mn'
                   ? 'Та 3 минут идэвхгүй байсан тул системээс автоматаар гарлаа. Дахин нэвтэрнэ үү.'
@@ -1025,6 +1060,8 @@ export default function App() {
   const patrol = usePatrol(
     authReady && profileReady && firebaseUser ? firebaseUser.uid : null,
     currentEmployee.fullName,
+    liveDataEpoch,
+    recoverLiveData,
   );
 
   const employeeDirectory = useMemo<Employee[]>(() => {
@@ -1058,14 +1095,6 @@ export default function App() {
     staySignedInRef.current = stay;
     writeOnShiftUser(stay ? firebaseUser.uid : null);
   }, [firebaseUser, profileReady, attendanceLoaded, isOnShift, userRole, isAdmin]);
-
-  const keepSignedIn = async () => {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
-    lastActivityRef.current = Date.now();
-    lastHeartbeatRef.current = Date.now();
-    await updateDoc(doc(db, 'sessions', uid), { lastActiveAt: serverTimestamp() });
-  };
 
   const checkinBoard = useCheckinBoard({
     enabled: authReady && Boolean(firebaseUser) && profileReady && isStaff,
@@ -2417,11 +2446,8 @@ export default function App() {
                   record={openShift}
                   shift={assignedShift}
                   keepSignedIn={keepSignedIn}
-                  onLoadError={() => {
-                    void keepSignedIn().then(
-                      () => window.setTimeout(() => setLiveDataEpoch((n) => n + 1), 5000),
-                      () => undefined,
-                    );
+                  onLoadError={(err) => {
+                    if (!recoverLiveData(err, liveDataEpoch)) console.error('Check-ins:', err);
                   }}
                 />
               )}
@@ -2449,6 +2475,8 @@ export default function App() {
                 userId={firebaseUser.uid}
                 locations={locations}
                 patrol={patrol}
+                liveDataEpoch={liveDataEpoch}
+                recoverLiveData={recoverLiveData}
               />
             )}
 

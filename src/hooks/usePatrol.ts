@@ -116,7 +116,12 @@ async function sendScan(
   return { kind: 'saved', checkpointName: String(name) };
 }
 
-export function usePatrol(uid: string | null, employeeName: string) {
+export function usePatrol(
+  uid: string | null,
+  employeeName: string,
+  liveDataEpoch: number,
+  recoverLiveData: (err: unknown, epoch: number) => boolean,
+) {
   const queue = useSyncExternalStore(subscribeScanQueue, getScanQueue);
   const [tick, setTick] = useState(0);
   const [shifts, setShifts] = useState<ShiftSpan[] | null>(null);
@@ -163,9 +168,12 @@ export function usePatrol(uid: string | null, employeeName: string) {
             clockOutIso: typeof s.data().clockOutIso === 'string' ? s.data().clockOutIso : null,
           })),
         ),
-      (err) => console.error('Patrol shifts:', err),
+      (err) => {
+        if (!recoverLiveData(err, liveDataEpoch)) console.error('Patrol shifts:', err);
+      },
     );
-  }, [uid, today]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uid, today, liveDataEpoch]);
 
   // Send whatever this phone has read. Failures stay queued for the next tick.
   useEffect(() => {
