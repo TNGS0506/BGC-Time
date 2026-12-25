@@ -10,10 +10,12 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
   limit,
+  orderBy,
   onSnapshot,
   query,
   serverTimestamp,
@@ -24,7 +26,9 @@ import {
 } from 'firebase/firestore';
 import { Bell, BellOff, KeyRound, LogOut, Menu, Moon, Sun, UserCircle2, X } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
+import { CheckinAlerts, CheckinBoard, useCheckinBoard } from './components/CheckinBoard';
 import { ClockView, HistoryView } from './components/ClockAndHistory';
+import { GuardCheckin } from './components/GuardCheckin';
 import { LoginGate } from './components/LoginGate';
 import { PatrolView } from './components/PatrolView';
 import { EmployeePayrollView, RequestsView } from './components/RequestsAndPayroll';
@@ -72,6 +76,15 @@ import {
   shiftTimeOffsetLabel,
   showBrowserNotification,
 } from './lib/shiftNotifications';
+import {
+  earlyLeaveMinutes,
+  findShift,
+  lateMinutes,
+  scheduledWorkMinutes,
+  shiftBounds,
+  shiftWorkDate,
+} from './lib/shifts';
+import { GUARD_DEPARTMENT, MAX_SHIFT_MS } from './lib/checkins';
 
 type MainView = 'clock' | 'patrol' | 'history' | 'requests' | 'payroll' | 'admin';
 
@@ -89,6 +102,8 @@ interface PendingOfflineClockIn {
   insideGeofence: boolean;
   isRemote: boolean;
   isMockLocation: boolean;
+  /** Missing on entries queued before lateness was calculated. */
+  lateMinutes?: number;
 }
 
 const OFFLINE_QUEUE_KEY = 'bgc_time_offline_queue_v1';
@@ -97,9 +112,28 @@ const IDLE_WARNING_MS = 30 * 1000;
 const SESSION_HEARTBEAT_MS = 20 * 1000;
 const LAST_ACTIVITY_KEY = 'bgc_time_last_activity';
 const FRESH_LOGIN_KEY = 'bgc_time_fresh_login';
+/** Holds the user id of a guard who is clocked in on this phone. */
+const ON_SHIFT_KEY = 'bgc_time_on_shift';
 
 function ubTodayDateStr(): string {
   return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function readOnShiftUser(): string | null {
+  try {
+    return localStorage.getItem(ON_SHIFT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeOnShiftUser(uid: string | null): void {
+  try {
+    if (uid) localStorage.setItem(ON_SHIFT_KEY, uid);
+    else localStorage.removeItem(ON_SHIFT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function tsToIso(val: unknown): string {
@@ -179,6 +213,11 @@ export default function App() {
   const lastHeartbeatRef = useRef<number>(0);
   const sessionDirtyRef = useRef<boolean>(false);
   const signingOutRef = useRef<boolean>(false);
+  /** Guards who are clocked in are not signed out for inactivity. */
+  const staySignedInRef = useRef<boolean>(false);
+  const [attendanceLoaded, setAttendanceLoaded] = useState(false);
+  /** Increased to restart the live data after the sign-in was refreshed. */
+  const [liveDataEpoch, setLiveDataEpoch] = useState(0);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passBusy, setPassBusy] = useState(false);
@@ -233,6 +272,8 @@ export default function App() {
         setEmployeePhones({});
         setLocations([]);
         setRemoteRecords([]);
+        setAttendanceLoaded(false);
+        staySignedInRef.current = false;
         setRequests([]);
         setAnnouncements([]);
         setAuditLogs([]);
@@ -257,6 +298,7 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    writeOnShiftUser(null);
     setIdleWarningSec(null);
     setDbBanner(null);
     if (message) {
@@ -310,6 +352,9 @@ export default function App() {
           }
           return;
         }
+
+        const isGuardRole = !['admin', 'manager', 'finance'].includes(String(userSnap.data().role));
+        staySignedInRef.current = !adminFlag && isGuardRole && readOnShiftUser() === uid;
 
         const isFreshLogin = (() => {
           try {
@@ -374,7 +419,8 @@ export default function App() {
               serverLastMs > 0 ? serverLastMs : localLastMs,
               localLastMs > 0 ? localLastMs : serverLastMs,
             );
-            if (!effectiveLastMs || nowMs - effectiveLastMs >= IDLE_TIMEOUT_MS) {
+            const onShift = !adminFlag && isGuardRole && readOnShiftUser() === uid;
+            if (!onShift && (!effectiveLastMs || nowMs - effectiveLastMs >= IDLE_TIMEOUT_MS)) {
               expired = true;
             }
           }
@@ -457,7 +503,7 @@ export default function App() {
             remoteAllowed: Boolean(d.remoteAllowed),
             leaveBalance: Number(d.leaveBalance ?? 15),
             active: isUserActive,
-            shiftId: INITIAL_SHIFTS[0].id,
+            shiftId: typeof d.shiftId === 'string' ? d.shiftId : null,
             workLocationIds: Array.isArray(d.workLocationIds)
               ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
               : [],
@@ -523,7 +569,7 @@ export default function App() {
 
     const recordActivity = () => {
       const now = Date.now();
-      if (now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+      if (!staySignedInRef.current && now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
         void endSessionAndSignOut(expiredMessage());
         return;
       }
@@ -546,7 +592,7 @@ export default function App() {
     const onVisibility = () => {
       if (document.visibilityState !== 'visible' || signingOutRef.current) return;
       const now = Date.now();
-      if (now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+      if (!staySignedInRef.current && now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
         void endSessionAndSignOut(expiredMessage());
         return;
       }
@@ -579,6 +625,10 @@ export default function App() {
     const intervalId = window.setInterval(() => {
       if (signingOutRef.current) return;
       const now = Date.now();
+      if (staySignedInRef.current) {
+        lastActivityRef.current = now;
+        sessionDirtyRef.current = true;
+      }
       const idleMs = now - lastActivityRef.current;
 
       if (idleMs >= IDLE_TIMEOUT_MS) {
@@ -635,6 +685,11 @@ export default function App() {
             const rawLast = sessionSnap.data().lastActiveAt;
             const serverLastMs = rawLast instanceof Timestamp ? rawLast.toMillis() : 0;
             if (!serverLastMs || Date.now() - serverLastMs >= IDLE_TIMEOUT_MS) {
+              if (staySignedInRef.current) {
+                await updateDoc(doc(db, 'sessions', uid), { lastActiveAt: serverTimestamp() });
+                setLiveDataEpoch((n) => n + 1);
+                return;
+              }
               await endSessionAndSignOut(
                 localeRef.current === 'mn'
                   ? 'Та 3 минут идэвхгүй байсан тул системээс автоматаар гарлаа. Дахин нэвтэрнэ үү.'
@@ -692,12 +747,13 @@ export default function App() {
     );
 
     const attQuery = canViewDirectory
-      ? query(collection(db, 'attendance'), limit(200))
+      ? query(collection(db, 'attendance'), orderBy('createdAt', 'desc'), limit(200))
       : query(collection(db, 'attendance'), where('userId', '==', uid), limit(200));
     unsubs.push(
       onSnapshot(
         attQuery,
         (snap) => {
+          if (!snap.metadata.fromCache) setAttendanceLoaded(true);
           setRemoteRecords(
             snap.docs.map((docSnap) => {
               const d = docSnap.data();
@@ -839,7 +895,7 @@ export default function App() {
                   remoteAllowed: Boolean(d.remoteAllowed),
                   leaveBalance: Number(d.leaveBalance ?? 15),
                   active: d.active !== false,
-                  shiftId: INITIAL_SHIFTS[0].id,
+                  shiftId: typeof d.shiftId === 'string' ? d.shiftId : null,
                   workLocationIds: Array.isArray(d.workLocationIds)
                     ? d.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
                     : [],
@@ -877,7 +933,7 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, firebaseUser, profileReady, canViewDirectory]);
+  }, [authReady, firebaseUser, profileReady, canViewDirectory, liveDataEpoch]);
 
   // Hydrate admin-only employee phone numbers from isolated private/info subcollection
   const employeeIdsKey = useMemo(
@@ -928,7 +984,7 @@ export default function App() {
       insideGeofence: q.insideGeofence,
       isRemote: q.isRemote,
       isMockLocation: q.isMockLocation,
-      lateMinutes: 0,
+      lateMinutes: q.lateMinutes ?? 0,
       earlyLeaveMinutes: 0,
       workedMinutes: 0,
       overtimeMinutes: 0,
@@ -962,7 +1018,7 @@ export default function App() {
       remoteAllowed: isAdmin,
       leaveBalance: 15,
       active: true,
-      shiftId: INITIAL_SHIFTS[0].id,
+      shiftId: null,
     };
   }, [ownProfile, employees, firebaseUser, isAdmin, userRole]);
 
@@ -980,7 +1036,44 @@ export default function App() {
   }, [employees, currentEmployee, employeePhones]);
 
   const t = COPY[locale];
-  const activeShift = INITIAL_SHIFTS[0];
+  const assignedShift = findShift(INITIAL_SHIFTS, currentEmployee.shiftId);
+  const activeShift = assignedShift ?? INITIAL_SHIFTS[0];
+
+  const openShift =
+    records.find(
+      (r) =>
+        r.userId === currentEmployee.id &&
+        r.clockOutUtc === null &&
+        Date.now() - Date.parse(r.clockInUtc) < MAX_SHIFT_MS,
+    ) ?? null;
+  const isOnShift = openShift !== null;
+  const isGuard = currentEmployee.department === GUARD_DEPARTMENT;
+
+  // Guards stay signed in while clocked in. Managers, finance and admins keep the 3-minute limit.
+  useEffect(() => {
+    if (!firebaseUser || !profileReady) return;
+    // Until the records have loaded, trust what this phone remembered.
+    if (!attendanceLoaded && !isOnShift) return;
+    const stay = isOnShift && userRole === 'employee' && !isAdmin;
+    staySignedInRef.current = stay;
+    writeOnShiftUser(stay ? firebaseUser.uid : null);
+  }, [firebaseUser, profileReady, attendanceLoaded, isOnShift, userRole, isAdmin]);
+
+  const keepSignedIn = async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    lastActivityRef.current = Date.now();
+    lastHeartbeatRef.current = Date.now();
+    await updateDoc(doc(db, 'sessions', uid), { lastActiveAt: serverTimestamp() });
+  };
+
+  const checkinBoard = useCheckinBoard({
+    enabled: authReady && Boolean(firebaseUser) && profileReady && isStaff,
+    employees: employeeDirectory,
+    requests,
+    shifts: INITIAL_SHIFTS,
+    graceMinutes: settings.graceMinutes,
+  });
 
   const clockedInTodayRef = useRef(false);
   useEffect(() => {
@@ -1146,7 +1239,7 @@ export default function App() {
           insideGeofence: item.insideGeofence,
           isRemote: item.isRemote,
           isMockLocation: item.isMockLocation,
-          lateMinutes: 0,
+          lateMinutes: item.lateMinutes ?? 0,
           earlyLeaveMinutes: 0,
           workedMinutes: 0,
           overtimeMinutes: 0,
@@ -1192,8 +1285,16 @@ export default function App() {
     }
 
     const id = `att-${Date.now()}`;
-    const nowUtc = new Date().toISOString();
-    const workDate = ubTodayDateStr();
+    const nowMs = Date.now();
+    const nowUtc = new Date(nowMs).toISOString();
+    const workDate = shiftWorkDate(nowMs, assignedShift);
+    // Coming back after a clock-out on the same shift is not a late arrival.
+    const isReturning = records.some(
+      (r) => r.userId === currentEmployee.id && r.workDate === workDate,
+    );
+    const late = isReturning
+      ? 0
+      : lateMinutes(nowMs, workDate, assignedShift, settings.graceMinutes);
 
     if (isOffline) {
       setOfflineQueue((prev) => [
@@ -1211,6 +1312,7 @@ export default function App() {
           insideGeofence: params.insideGeofence,
           isRemote: params.isRemote,
           isMockLocation: params.isMockLocation,
+          lateMinutes: late,
         },
         ...prev,
       ]);
@@ -1228,7 +1330,7 @@ export default function App() {
       insideGeofence: params.insideGeofence,
       isRemote: params.isRemote,
       isMockLocation: params.isMockLocation,
-      lateMinutes: 0,
+      lateMinutes: late,
       earlyLeaveMinutes: 0,
       workedMinutes: 0,
       overtimeMinutes: 0,
@@ -1275,7 +1377,12 @@ export default function App() {
       await updateDoc(doc(db, 'attendance', recordId), {
         clockOutIso: nowUtc,
         workedMinutes: mins,
-        earlyLeaveMinutes: 0,
+        earlyLeaveMinutes: earlyLeaveMinutes(
+          Date.parse(target.clockInUtc),
+          Date.parse(nowUtc),
+          target.workDate,
+          assignedShift,
+        ),
         overtimeMinutes: Math.max(0, mins - 480),
         updatedAt: serverTimestamp(),
       });
@@ -1365,12 +1472,14 @@ export default function App() {
           const emp = employeeDirectory.find((e) => e.id === target.userId);
           const attId = `att-corr-${Date.now()}`;
           const baseLoc = locations[0];
+          const shift = findShift(INITIAL_SHIFTS, emp?.shiftId) ?? INITIAL_SHIFTS[0];
+          const { startMs, endMs } = shiftBounds(target.startDate, shift);
           await setDoc(doc(db, 'attendance', attId), {
             userId: target.userId,
             employeeName: (emp?.fullName ?? 'Employee').slice(0, 100),
             workDate: target.startDate,
-            clockInIso: `${target.startDate}T01:00:00Z`,
-            clockOutIso: `${target.startDate}T10:00:00Z`,
+            clockInIso: new Date(startMs).toISOString(),
+            clockOutIso: new Date(endMs).toISOString(),
             inLat: baseLoc?.lat ?? 47.9185,
             inLng: baseLoc?.lng ?? 106.9176,
             distanceMeters: 0,
@@ -1379,7 +1488,7 @@ export default function App() {
             isMockLocation: false,
             lateMinutes: 0,
             earlyLeaveMinutes: 0,
-            workedMinutes: 480,
+            workedMinutes: scheduledWorkMinutes(shift),
             overtimeMinutes: 0,
             source: 'request_correction',
             notes: target.reason.slice(0, 400),
@@ -1541,6 +1650,7 @@ export default function App() {
         workLocationIds: Array.isArray(emp.workLocationIds)
           ? emp.workLocationIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 30)
           : [],
+        ...(emp.shiftId ? { shiftId: emp.shiftId } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1588,6 +1698,7 @@ export default function App() {
       active: boolean;
       phone: string;
       workLocationIds: string[];
+      shiftId: string | null;
     },
   ): Promise<{ ok: boolean; message?: string }> => {
     if (!isAdmin || !firebaseUser) {
@@ -1621,6 +1732,9 @@ export default function App() {
         remoteAllowed: Boolean(updates.remoteAllowed),
         active: Boolean(nextActive),
         workLocationIds: nextLocationIds,
+        ...(updates.shiftId !== (existingTarget?.shiftId ?? null)
+          ? { shiftId: updates.shiftId ?? deleteField() }
+          : {}),
         updatedAt: serverTimestamp(),
       });
 
@@ -1673,6 +1787,7 @@ export default function App() {
                 leaveBalance: Math.max(0, Math.min(120, Number(updates.leaveBalance) || 0)),
                 remoteAllowed: Boolean(updates.remoteAllowed),
                 workLocationIds: nextLocationIds,
+                shiftId: updates.shiftId,
               }
             : prev,
         );
@@ -1823,17 +1938,19 @@ export default function App() {
   };
 
   const handleManualAddRecord = async (userId: string, workDate: string, note: string) => {
-    if (!isStaff || !firebaseUser) return;
+    if (!isStaff || !firebaseUser || !workDate) return;
     const emp = employeeDirectory.find((e) => e.id === userId);
     const id = `att-man-${Date.now()}`;
     const baseLoc = locations[0];
+    const shift = findShift(INITIAL_SHIFTS, emp?.shiftId) ?? INITIAL_SHIFTS[0];
+    const { startMs, endMs } = shiftBounds(workDate, shift);
     try {
       await setDoc(doc(db, 'attendance', id), {
         userId,
         employeeName: (emp?.fullName ?? userId).slice(0, 100),
         workDate,
-        clockInIso: `${workDate}T01:00:00Z`,
-        clockOutIso: `${workDate}T10:00:00Z`,
+        clockInIso: new Date(startMs).toISOString(),
+        clockOutIso: new Date(endMs).toISOString(),
         inLat: baseLoc?.lat ?? 47.9185,
         inLng: baseLoc?.lng ?? 106.9176,
         distanceMeters: 0,
@@ -1842,7 +1959,7 @@ export default function App() {
         isMockLocation: false,
         lateMinutes: 0,
         earlyLeaveMinutes: 0,
-        workedMinutes: 480,
+        workedMinutes: scheduledWorkMinutes(shift),
         overtimeMinutes: 0,
         source: 'admin_manual',
         notes: note.slice(0, 400),
@@ -2271,12 +2388,44 @@ export default function App() {
           </div>
         )}
 
+        {isStaff && (
+          <CheckinAlerts
+            locale={locale}
+            board={checkinBoard}
+            onHandle={(id) =>
+              checkinBoard.handle(id, firebaseUser.uid, currentEmployee.fullName)
+            }
+          />
+        )}
+
         {!profileReady ? (
           <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
             {locale === 'mn' ? 'Мэдээлэл ачаалж байна...' : 'Loading your workspace...'}
           </div>
         ) : (
           <>
+            {activeView === 'clock' &&
+              openShift &&
+              !openShift.pendingSync &&
+              isGuard && (
+                <GuardCheckin
+                  key={`${openShift.id}-${liveDataEpoch}`}
+                  locale={locale}
+                  userId={firebaseUser.uid}
+                  employeeName={currentEmployee.fullName}
+                  orgName={settings.orgName}
+                  record={openShift}
+                  shift={assignedShift}
+                  keepSignedIn={keepSignedIn}
+                  onLoadError={() => {
+                    void keepSignedIn().then(
+                      () => window.setTimeout(() => setLiveDataEpoch((n) => n + 1), 5000),
+                      () => undefined,
+                    );
+                  }}
+                />
+              )}
+
             {activeView === 'clock' && (
               <ClockView
                 locale={locale}
@@ -2329,6 +2478,9 @@ export default function App() {
 
             {activeView === 'admin' && canViewDirectory && (
               <AdminDashboard
+                checkinBoard={
+                  isStaff ? <CheckinBoard locale={locale} board={checkinBoard} /> : undefined
+                }
                 locale={locale}
                 isAdmin={isAdmin}
                 userRole={userRole}
