@@ -26,6 +26,7 @@ import { Bell, BellOff, KeyRound, LogOut, Menu, Moon, Sun, UserCircle2, X } from
 import { AdminDashboard } from './components/AdminDashboard';
 import { ClockView, HistoryView } from './components/ClockAndHistory';
 import { LoginGate } from './components/LoginGate';
+import { PatrolView } from './components/PatrolView';
 import { EmployeePayrollView, RequestsView } from './components/RequestsAndPayroll';
 import {
   Announcement,
@@ -55,6 +56,8 @@ import {
   handleFirestoreError,
   phoneToAuthEmail,
 } from './lib/firebase';
+import { usePatrol } from './hooks/usePatrol';
+import { getScanQueue } from './lib/patrol';
 import { SalaryImportRow } from './lib/payrollExcel';
 import {
   BrowserNotifPermission,
@@ -70,7 +73,7 @@ import {
   showBrowserNotification,
 } from './lib/shiftNotifications';
 
-type MainView = 'clock' | 'history' | 'requests' | 'payroll' | 'admin';
+type MainView = 'clock' | 'patrol' | 'history' | 'requests' | 'payroll' | 'admin';
 
 interface PendingOfflineClockIn {
   id: string;
@@ -129,7 +132,9 @@ export default function App() {
     return saved === 'en' ? 'en' : 'mn';
   });
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('bgc_time_dark') === 'true');
-  const [view, setView] = useState<MainView>('clock');
+  const [view, setView] = useState<MainView>(() =>
+    getScanQueue().length > 0 ? 'patrol' : 'clock',
+  );
   const [isOffline, setIsOffline] = useState(false);
 
   const [authReady, setAuthReady] = useState(false);
@@ -960,6 +965,11 @@ export default function App() {
       shiftId: INITIAL_SHIFTS[0].id,
     };
   }, [ownProfile, employees, firebaseUser, isAdmin, userRole]);
+
+  const patrol = usePatrol(
+    authReady && profileReady && firebaseUser ? firebaseUser.uid : null,
+    currentEmployee.fullName,
+  );
 
   const employeeDirectory = useMemo<Employee[]>(() => {
     const list = employees.length > 0 ? employees : [currentEmployee];
@@ -1926,23 +1936,32 @@ export default function App() {
 
   if (!firebaseUser || bootstrapInProgressRef.current) {
     return (
-      <LoginGate
-        locale={locale}
-        dark={dark}
-        externalError={loginExternalError}
-        onClearExternalError={() => setLoginExternalError(null)}
-        onToggleLocale={setLocale}
-        onToggleDark={() => setDark((d) => !d)}
-        onBootstrapStart={() => {
-          bootstrapInProgressRef.current = true;
-        }}
-        onBootstrapComplete={(ok) => {
-          bootstrapInProgressRef.current = false;
-          if (ok) {
-            setProfileTrigger((n) => n + 1);
-          }
-        }}
-      />
+      <>
+        {patrol.unclaimed && (
+          <div role="status" className="px-5 py-4 bg-blue-700 text-white text-lg font-medium text-center">
+            {locale === 'mn'
+              ? 'Шалгах цэг уншигдлаа. Бүртгэхийн тулд 10 минутын дотор нэвтэрнэ үү.'
+              : 'Checkpoint read. Sign in within 10 minutes to register it.'}
+          </div>
+        )}
+        <LoginGate
+          locale={locale}
+          dark={dark}
+          externalError={loginExternalError}
+          onClearExternalError={() => setLoginExternalError(null)}
+          onToggleLocale={setLocale}
+          onToggleDark={() => setDark((d) => !d)}
+          onBootstrapStart={() => {
+            bootstrapInProgressRef.current = true;
+          }}
+          onBootstrapComplete={(ok) => {
+            bootstrapInProgressRef.current = false;
+            if (ok) {
+              setProfileTrigger((n) => n + 1);
+            }
+          }}
+        />
+      </>
     );
   }
 
@@ -1957,6 +1976,7 @@ export default function App() {
 
   const navLinks: { id: MainView; label: string }[] = [
     { id: 'clock', label: t.navClock },
+    { id: 'patrol', label: t.navPatrol },
     { id: 'history', label: t.navHistory },
     { id: 'requests', label: t.navRequests },
     { id: 'payroll', label: t.navPayroll },
@@ -2205,6 +2225,40 @@ export default function App() {
           </div>
         )}
 
+        {patrol.pending > 0 && (
+          <div role="status" className="px-5 py-4 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-lg text-blue-900 dark:text-blue-100">
+            {locale === 'mn'
+              ? `Шалгах цэгийн бүртгэл илгээж байна: ${patrol.pending}. Интернетгүй бол утсанд хадгалагдана.`
+              : `Sending checkpoint scans: ${patrol.pending}. They stay on this phone until there is a connection.`}
+          </div>
+        )}
+
+        {patrol.notice && (
+          <div
+            role="status"
+            className={`px-5 py-4 rounded-xl border text-lg font-medium flex items-center justify-between gap-3 ${
+              patrol.notice.kind === 'saved'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'
+                : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-100'
+            }`}
+          >
+            <span>
+              {patrol.notice.kind === 'saved'
+                ? `${locale === 'mn' ? 'Бүртгэгдлээ' : 'Checkpoint registered'}: ${patrol.notice.checkpointName}`
+                : patrol.notice.kind === 'expired'
+                ? locale === 'mn'
+                  ? 'Нэвтрэхээс өмнөх уншилт хүчингүй болсон. Шошгыг дахин уншуулна уу.'
+                  : 'The tag was read too long before sign-in. Please scan it again.'
+                : locale === 'mn'
+                ? 'Энэ шошго бүртгэлгүй эсвэл хаагдсан байна. Менежертээ хэлнэ үү.'
+                : 'This tag is not registered or was switched off. Tell your manager.'}
+            </span>
+            <button onClick={patrol.clearNotice} className="underline shrink-0">
+              {locale === 'mn' ? 'Хаах' : 'Dismiss'}
+            </button>
+          </div>
+        )}
+
         {dbBanner && (
           <div className="px-4 py-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 break-words flex items-center justify-between gap-3">
             <span>{dbBanner}</span>
@@ -2236,6 +2290,16 @@ export default function App() {
                 onSyncNow={() => void syncOfflineQueue()}
                 onClockIn={handleClockIn}
                 onClockOut={handleClockOut}
+              />
+            )}
+
+            {activeView === 'patrol' && (
+              <PatrolView
+                locale={locale}
+                employee={currentEmployee}
+                userId={firebaseUser.uid}
+                locations={locations}
+                patrol={patrol}
               />
             )}
 
@@ -2293,6 +2357,7 @@ export default function App() {
                 onAddLocation={handleAddLocation}
                 onDeleteLocation={handleDeleteLocation}
                 onSeedDefaultLocations={handleSeedDefaultLocations}
+                onAudit={writeAuditLog}
               />
             )}
           </>
@@ -2619,7 +2684,7 @@ export default function App() {
       {/* Mobile Bottom Tab Bar */}
       <nav
         className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid ${
-          canViewDirectory ? 'grid-cols-5' : 'grid-cols-4'
+          canViewDirectory ? 'grid-cols-6' : 'grid-cols-5'
         } h-16 no-print`}
       >
         {navLinks.map((link) => (

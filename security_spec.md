@@ -11,6 +11,10 @@
 - Employees can create `/requests/{requestId}` only with `status: 'pending'` and cancel only while `status == 'pending'`.
 - All `createdAt` / `updatedAt` timestamps must equal `request.time`.
 - `/auditLogs/{logId}` is append-only by admins; updates and deletes are forbidden.
+- Only admins and managers can create or switch off `/checkpoints/{checkpointId}`; name and position cannot be edited.
+- The id of a `/checkpointTags/{tagCode}` document is the secret on the NFC tag. Employees can `get` a code they have read but cannot list codes.
+- `/checkpointScans/{scanId}` needs a tag code that belongs to the named active checkpoint, and is append-only for everyone.
+- `/trackPoints/{pointId}` must reference the writer's own attendance record. Only the owner, managers and admins can read tracks; finance cannot.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (All MUST Return PERMISSION_DENIED)
 1. Unauthenticated read of `/attendance`.
